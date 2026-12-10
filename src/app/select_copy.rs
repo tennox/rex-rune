@@ -62,19 +62,16 @@ impl Workspace {
         }
     }
 
-    /// A middle-click on `block` that no program asked for: paste the primary selection
-    /// there, if the setting is on. The read answers later and reaches the pane only if it
-    /// is still a pane of the session on screen and no dialog has opened since.
+    /// A middle-click on `block`: paste the primary selection there, if the setting is on.
+    /// The program keeps the click only while the setting is off. The read answers later and
+    /// reaches the pane only if it is still a pane of the session on screen and no dialog has
+    /// opened since.
     pub fn paste_primary(&mut self, block: &str) {
         if !self.primary_selection() || self.in_copy_mode() {
             return;
         }
         let asked = self.term_key(block);
-        if !self
-            .terminals
-            .get(&asked)
-            .is_some_and(|t| t.status().live && !t.tracking())
-        {
+        if !self.terminals.get(&asked).is_some_and(|t| t.status().live) {
             return;
         }
         let session = self.model().selected.clone();
@@ -97,7 +94,6 @@ impl Workspace {
             }
             if let Some(term) = s.terminals.get_mut(&asked)
                 && term.status().live
-                && !term.tracking()
                 && term.try_send(Command::Paste(text))
             {
                 s.typed_into_terminal();
