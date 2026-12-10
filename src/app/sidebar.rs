@@ -504,6 +504,13 @@ fn window_row(
         });
     let activity = tab_activity(model, tab);
     let label = tab_name(model, tab, s.generated_titles());
+    // The tree hides the name's project-tag prefix: its heading says it already. The plain
+    // list has no headings, so there the prefix is the project cue and stays on.
+    let label = if s.settings.sidebar_tree {
+        without_project_tag(&label)
+    } else {
+        label
+    };
     let (target_session, target_window) = (session.to_owned(), id.to_owned());
     let (rename_session, rename_window) = (session.to_owned(), id.to_owned());
     let (menu_session, menu_window) = (session.to_owned(), id.to_owned());
@@ -644,6 +651,15 @@ pub(super) fn project_tag(label: &str) -> Option<&str> {
     let head = label.split(" · ").next()?;
     let word = head.rsplit(char::is_whitespace).next()?;
     (word.len() > 1 && matches!(word.as_bytes()[0], b'+' | b'#')).then_some(word)
+}
+
+/// What a tree row shows for a name: its `+<tag> · ` prefix hidden, because the tag heading
+/// over the group already says it. Display only — the name and title stay untouched.
+pub(super) fn without_project_tag(label: &str) -> String {
+    match project_tag(label) {
+        Some(tag) => label.replacen(&format!("{tag} · "), "", 1),
+        None => label.to_owned(),
+    }
 }
 
 /// The order the sidebar tree lists a session's windows in: those carrying a project tag,
@@ -847,15 +863,23 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                 {
                     // Every row keeps room for the session's highest number.
                     let digits = number_digits(view.windows.len());
-                    let labels: Vec<String> = view
-                        .windows
-                        .iter()
-                        .map(|tab| tab_name(&host.model, tab, s.generated_titles()))
-                        .collect();
                     // The tree's order: windows carrying a project tag, grouped by tag,
-                    // then the untagged ones — each group in the session's own order.
+                    // then the untagged ones — each group in the session's own order. The
+                    // plain list keeps the session's order and shows no headings.
+                    let order: Vec<(Option<String>, usize)> = if s.settings.sidebar_tree {
+                        let names: Vec<String> = view
+                            .windows
+                            .iter()
+                            .map(|tab| tab_name(&host.model, tab, s.generated_titles()))
+                            .collect();
+                        tree_order(&names)
+                    } else {
+                        (0..view.windows.len())
+                            .map(|position| (None, position))
+                            .collect()
+                    };
                     let mut group_tag: Option<String> = None;
-                    for (tag, position) in tree_order(&labels) {
+                    for (tag, position) in order {
                         let tab = &view.windows[position];
                         if tab.window_id.is_none() {
                             continue;

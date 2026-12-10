@@ -1,6 +1,6 @@
 //! The sidebar tree: a session's windows listed beneath it, grouped by the `+<tag> · `
 //! project-tag convention their names carry.
-use super::super::sidebar::{project_tag, tree_order};
+use super::super::sidebar::{project_tag, tree_order, without_project_tag};
 use super::*;
 
 #[test]
@@ -24,6 +24,19 @@ fn project_tags_follow_the_name_convention() {
     );
     assert_eq!(project_tag("a · b · c"), None);
     assert_eq!(project_tag(""), None);
+}
+
+#[test]
+fn tree_rows_hide_the_tag_prefix_while_the_plain_list_keeps_it() {
+    assert_eq!(
+        without_project_tag("π - +nix/config · Fix tab names - nix-config"),
+        "π - Fix tab names - nix-config",
+        "only the tag prefix goes, the name's decoration stays"
+    );
+    assert_eq!(without_project_tag("+zj-tree · second"), "second");
+    assert_eq!(without_project_tag("#global · notes"), "notes");
+    assert_eq!(without_project_tag("plain"), "plain", "nothing to hide");
+    assert_eq!(without_project_tag(""), "");
 }
 
 #[test]
@@ -97,6 +110,46 @@ fn the_sidebar_tree_lists_each_sessions_windows_under_their_tag() {
     assert!(
         tops.windows(2).all(|pair| pair[0] <= pair[1]),
         "tag groups list in order: {tops:?}"
+    );
+    let shown = element_text(&rt, "sidebar-tab:0:s:split").join(" ");
+    assert!(
+        shown.contains("third") && !shown.contains("+nix/config"),
+        "the row under its tag heading drops the redundant prefix: {shown:?}"
+    );
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn the_plain_sidebar_list_keeps_full_names_and_the_sessions_order() {
+    let (mut ws, _rx) = tabbed_workspace("single");
+    let view = ws.hosts[0].model.views.get_mut("s").unwrap();
+    view.windows[0].label = Some("+zj-tree · second".into());
+    view.windows[1].label = Some("+nix/config · third".into());
+    ws.settings.vertical_tabs = true;
+    ws.toggle_sidebar();
+    let mut rt = runtime(ws);
+    for _ in 0..6 {
+        rt.frame(1. / 60.);
+    }
+    assert!(
+        !has(&rt, "sidebar-tag:0:s:+nix/config"),
+        "no headings without the tree"
+    );
+    let shown = element_text(&rt, "sidebar-tab:0:s:single").join(" ");
+    assert!(
+        shown.contains("+zj-tree · second"),
+        "the plain list keeps the name as it is: {shown:?}"
+    );
+    let top = |key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .rect[1]
+    };
+    assert!(
+        top("sidebar-tab:0:s:single") < top("sidebar-tab:0:s:split"),
+        "the plain list keeps the session's own order"
     );
     std::fs::remove_file(&rt.state.settings_path).ok();
 }

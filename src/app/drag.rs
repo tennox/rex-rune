@@ -404,7 +404,11 @@ impl Workspace {
                                 && !self.sidebar_tabs()
                                 && model.selected.as_ref() == Some(session)
                         }
-                        Rail::Sidebar => sidebar && self.sidebar_tabs(),
+                        Rail::Sidebar => {
+                            // The tree's rows are click-only: its order is derived from the
+                            // project tags, so a reorder would land somewhere else than shown.
+                            sidebar && self.sidebar_tabs() && !self.settings.sidebar_tree
+                        }
                         // The switcher lists sessions, never tabs.
                         Rail::Switcher => false,
                     };
@@ -596,23 +600,30 @@ impl Workspace {
                         Some((id, state.item_rect(Item::Session(host_id, id.to_owned()))?))
                     })
                     .collect::<Option<Vec<_>>>()?;
-                // In vertical-tabs mode, a session and its tabs move as a group.
-                // The final slot is below the last tab, not between its session and tabs.
+                // When the sidebar lists a session's tabs, a session and its rows move as a
+                // group. The final slot is below the whole block — the lowest tab row, which
+                // the tree's grouped order need not put at the server's last window.
                 let mut end = None;
-                if self.sidebar_tabs()
+                if self.sidebar_tree()
                     && let Some((session, _)) = rows.last()
-                    && let Some(tab) = model
-                        .views
-                        .get(*session)
-                        .and_then(|v| v.windows.iter().rev().find_map(|w| w.window_id.as_ref()))
-                    && let Some(tail) = state.item_rect(Item::Tab(
-                        Rail::Sidebar,
-                        host_id,
-                        (*session).to_owned(),
-                        tab.clone(),
-                    ))
+                    && let Some(bottoms) = model.views.get(*session).map(|v| {
+                        v.windows
+                            .iter()
+                            .filter_map(|w| w.window_id.as_deref())
+                            .map(|id| {
+                                let rect = state.item_rect(Item::Tab(
+                                    Rail::Sidebar,
+                                    host_id,
+                                    (*session).to_owned(),
+                                    id.to_owned(),
+                                ))?;
+                                Some(rect[1] + rect[3])
+                            })
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    && let Some(tail) = bottoms.and_then(|b| b.into_iter().reduce(f32::max))
                 {
-                    end = Some(tail[1] + tail[3]);
+                    end = Some(tail);
                 }
                 insertion(&rows, id, Rail::Sidebar, sidebar?, point, scale, end)
             }
