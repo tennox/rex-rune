@@ -83,9 +83,11 @@ live and tracks the mouse. This is separate from Shift+drag for local selection.
 
 **Copy on selection** copies only a completed pointer selection, on release.
 **Primary selection** additionally owns the desktop's PRIMARY selection and pastes
-it on a middle click, never during a drag or over a mouse-reporting program. Both
-copy options default off. X11 clipboard acceptance is verified; Wayland PRIMARY
-depends on compositor support and is not yet validated.
+it on a middle click, never during a drag. When opted in, the middle button is the
+person's, even over a program that tracks the mouse: the click pastes instead of
+reaching the program, as it does in Ghostty. Both copy options default off. X11
+clipboard acceptance is verified; Wayland PRIMARY depends on compositor support and
+is not yet validated.
 
 ## Clipboard (OSC 52)
 

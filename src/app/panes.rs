@@ -549,6 +549,9 @@ fn pane_card(
                     let cell = s.metrics().cell;
                     let focused = s.focused_key().as_ref() == Some(&k2);
                     let copies = s.settings.terminal.copy_on_selection || s.primary_selection();
+                    // A middle click pastes the primary selection, as Ghostty does, even over a
+                    // program that tracks the mouse: the setting says the button is the user's.
+                    let paste_primary = s.primary_selection();
                     let button = match tx.button() {
                         PointerButton::Primary => "left",
                         PointerButton::Middle => "middle",
@@ -587,8 +590,8 @@ fn pane_card(
                     let mods = tx.mods();
                     let at = t.cell_at(d.x, d.y, cell);
                     if d.phase == Phase::Down {
-                        t.primary_press =
-                            (button == "middle" && !t.tracking()).then_some((d.x, d.y));
+                        t.primary_press = (button == "middle" && (!t.tracking() || paste_primary))
+                            .then_some((d.x, d.y));
                         if !focused {
                             let _ = t.connection.commands.focus();
                         }
@@ -603,8 +606,13 @@ fn pane_card(
                             t.pressed_link = Some(link.uri);
                             return;
                         }
-                        // Shift keeps local selection, as Ghostty and xterm do.
-                        if t.tracking() && !mods.shift && t.status().live {
+                        // Shift keeps local selection, as Ghostty and xterm do. A middle click
+                        // that pastes the primary selection never reaches the program.
+                        if t.tracking()
+                            && !mods.shift
+                            && t.status().live
+                            && !(button == "middle" && paste_primary)
+                        {
                             t.clear_selection();
                             t.mouse = Some(MouseGesture { button });
                             t.send_mouse("press", Some(button), at, mods);
@@ -651,7 +659,7 @@ fn pane_card(
                             t.primary_press = None;
                         }
                         if d.phase == Phase::Up {
-                            let paste = t.primary_press.take().is_some() && !t.tracking();
+                            let paste = t.primary_press.take().is_some();
                             if paste {
                                 s.paste_primary(&k2.1);
                             }
