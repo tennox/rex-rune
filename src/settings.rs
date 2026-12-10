@@ -371,6 +371,10 @@ pub struct Settings {
     pub window_size: Option<[f32; 2]>,
     pub interface: interface::InterfaceConfig,
     pub vertical_tabs: bool,
+    /// The sidebar lists every session's windows beneath it, grouped by the `+<tag> · `
+    /// project-tag convention their names carry. Independent of where the toolbar's tab
+    /// strip lives.
+    pub sidebar_tree: bool,
     pub pane_density: PaneDensity,
     pub pane_header: PaneHeader,
     pub pane_padding: f32,
@@ -528,6 +532,7 @@ impl Default for Settings {
             sessions: HashMap::new(),
             sidebar_width: 236.,
             sidebar_open: false,
+            sidebar_tree: false,
             window_size: None,
             interface: interface::InterfaceConfig::default(),
             vertical_tabs: false,

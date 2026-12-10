@@ -487,7 +487,7 @@ impl Workspace {
                 v
             });
         let mut tabs = Vec::new();
-        let listing = self.sidebar_tabs();
+        let listing = self.sidebar.is_open() && self.sidebar_tree();
         for (index, host) in self
             .hosts
             .iter()

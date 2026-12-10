@@ -100,6 +100,8 @@ mod shared_hosts_tests;
 mod shortcut_cache_tests;
 #[path = "shortcuts_page_tests.rs"]
 mod shortcuts_page_tests;
+#[path = "sidebar_tree_tests.rs"]
+mod sidebar_tree_tests;
 #[path = "slots_tests.rs"]
 mod slots_tests;
 #[path = "sound_tests.rs"]

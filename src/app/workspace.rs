@@ -1649,10 +1649,10 @@ impl Workspace {
         self.sync_prefetch();
     }
 
-    /// Ask each host for the views of the sessions whose tabs the sidebar lists: those of
-    /// expanded hosts, while the sidebar is open with Sidebar tab position.
+    /// Ask each host for the views of the sessions whose windows the sidebar lists: those
+    /// of expanded hosts, while the sidebar is open and listing windows.
     pub fn sync_prefetch(&mut self) {
-        let listing = self.sidebar_tabs();
+        let listing = self.sidebar.is_open() && self.sidebar_tree();
         for index in 0..self.hosts.len() {
             let wanted: HashSet<String> = if listing
                 && !self.settings.hosts[index].collapsed
@@ -1951,6 +1951,12 @@ impl Workspace {
     /// only while the sidebar is open.
     pub fn sidebar_tabs(&self) -> bool {
         self.settings.vertical_tabs && self.sidebar.is_open()
+    }
+
+    /// The sidebar lists every session's windows beneath it: the sidebar tree, or Sidebar
+    /// tab position. The preference alone — not whether the sidebar is on screen.
+    pub fn sidebar_tree(&self) -> bool {
+        self.settings.vertical_tabs || self.settings.sidebar_tree
     }
 
     /// Whether the sidebar lists saved host `index` under the current host filter. The active

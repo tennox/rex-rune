@@ -323,6 +323,22 @@ fn interface(s: &Workspace) -> El {
                     ),
                 ),
                 setting(
+                    "Sidebar tree",
+                    "List each session's windows under it, grouped by project tag.",
+                    Switch::new(s.settings.sidebar_tree)
+                        .label("Sidebar tree")
+                        .hide_label()
+                        .on_toggle(|s: &mut Workspace| {
+                            s.settings.sidebar_tree = !s.settings.sidebar_tree;
+                            if s.settings.sidebar_tree {
+                                s.sidebar.set_open(true);
+                            }
+                            s.save();
+                        })
+                        .build(k)
+                        .key("sidebar-tree"),
+                ),
+                setting(
                     "Show tab icons",
                     "0–5 distinct programs; focused pane first.",
                     stepper(

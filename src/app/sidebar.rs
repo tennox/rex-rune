@@ -21,6 +21,7 @@ use rune::{
 const HOST_ROW: f32 = 28.;
 const SESSION_ROW: f32 = 32.;
 const NOTE_ROW: f32 = 28.;
+const TAG_ROW: f32 = 22.;
 const GROUP_GAP: f32 = 12.;
 
 fn host_header(s: &Workspace, index: usize) -> El {
@@ -377,11 +378,7 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
         } else {
             label.to_owned()
         })
-        .h(if s.settings.vertical_tabs {
-            24.
-        } else {
-            SESSION_ROW
-        })
+        .h(if s.sidebar_tree() { 24. } else { SESSION_ROW })
         .px(10.)
         .gap(10.)
         .center_y()
@@ -397,27 +394,27 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
         .on_secondary_press(move |s: &mut Workspace, p, _| {
             s.session_menu(index, menu_id.clone(), (p.x, p.y))
         });
-    if selected && !s.settings.vertical_tabs {
+    if selected && !s.sidebar_tree() {
         e = e.child(current_fill());
     } else {
         e = e.hover(tint(0.05));
     }
     e = e
-        .child(if s.settings.vertical_tabs {
+        .child(if s.sidebar_tree() {
             el()
         } else {
             program_tile(s.session_icon(index, id), SESSION_TILE)
         })
         .child(
             text(label.to_owned())
-                .font(if s.settings.vertical_tabs {
+                .font(if s.sidebar_tree() {
                     medium(11.5)
                 } else if selected {
                     medium(13.)
                 } else {
                     ui(13.)
                 })
-                .color(rgb(if selected && !s.settings.vertical_tabs || in_slot {
+                .color(rgb(if selected && !s.sidebar_tree() || in_slot {
                     ink()
                 } else {
                     muted_on_rail()
@@ -432,7 +429,7 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
     // A session on screen speaks through its tabs, and so does one whose tabs are listed
     // under it; any other says the most pressing thing one of its tabs would.
     if !selected
-        && !s.settings.vertical_tabs
+        && !s.sidebar_tree()
         && let Some((word, tone, tab)) = s.session_word(index, id)
     {
         e = e.child(
@@ -640,6 +637,48 @@ fn note(text_: &str, color: u32) -> El {
     )
 }
 
+/// The project tag a name carries by the `+<tag> · ` convention (the names pi generates),
+/// such as `+nix/config` in `π - +nix/config · Fix tab names - nix-config`: the tag is the
+/// last word before the first ` · `, so decoration around the name is tolerated.
+pub(super) fn project_tag(label: &str) -> Option<&str> {
+    let head = label.split(" · ").next()?;
+    let word = head.rsplit(char::is_whitespace).next()?;
+    (word.len() > 1 && matches!(word.as_bytes()[0], b'+' | b'#')).then_some(word)
+}
+
+/// The order the sidebar tree lists a session's windows in: those carrying a project tag,
+/// grouped by tag with the groups alphabetical, then the untagged ones — each keeping the
+/// session's own order. Returns (tag, window position) pairs.
+pub(super) fn tree_order(labels: &[String]) -> Vec<(Option<String>, usize)> {
+    let mut order: Vec<(Option<String>, usize)> = labels
+        .iter()
+        .enumerate()
+        .map(|(position, label)| (project_tag(label).map(str::to_owned), position))
+        .collect();
+    order.sort_by(|a, b| {
+        (a.0.is_none(), a.0.as_deref(), a.1).cmp(&(b.0.is_none(), b.0.as_deref(), b.1))
+    });
+    order
+}
+
+/// The project tag heading its group of windows under a session in the sidebar tree.
+fn tag_row(index: usize, session: &str, tag: &str) -> El {
+    row()
+        .key(format!("sidebar-tag:{index}:{session}:{tag}"))
+        .h(TAG_ROW)
+        .ml(12.)
+        .pl(10.)
+        .center_y()
+        .child(
+            text(tag.to_owned())
+                .font(label_caps())
+                .text_case(rune::TextCase::Uppercase)
+                .color(rgb(muted_on_rail()))
+                .truncate()
+                .help_when_truncated(tag.to_owned()),
+        )
+}
+
 fn new_session(s: &Workspace, index: usize) -> El {
     let help = format!("New session on {}", s.settings.hosts[index].label);
     row()
@@ -798,27 +837,43 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         if !config.collapsed {
             for session in &host.model.sessions {
                 group = group.child(session_row(s, index, &session.session_id, &session.label));
-                height += if s.settings.vertical_tabs {
+                height += if s.sidebar_tree() {
                     26.
                 } else {
                     SESSION_ROW + 2.
                 };
-                if s.settings.vertical_tabs
+                if s.sidebar_tree()
                     && let Some(view) = host.model.views.get(&session.session_id)
                 {
                     // Every row keeps room for the session's highest number.
                     let digits = number_digits(view.windows.len());
-                    for (position, tab) in view.windows.iter().enumerate() {
-                        if tab.window_id.is_some() {
-                            let number = s
-                                .settings
-                                .interface
-                                .tab_numbers
-                                .then_some((position + 1, digits));
-                            group =
-                                group.child(window_row(s, index, &session.session_id, tab, number));
-                            height += 34.;
+                    let labels: Vec<String> = view
+                        .windows
+                        .iter()
+                        .map(|tab| tab_name(&host.model, tab, s.generated_titles()))
+                        .collect();
+                    // The tree's order: windows carrying a project tag, grouped by tag,
+                    // then the untagged ones — each group in the session's own order.
+                    let mut group_tag: Option<String> = None;
+                    for (tag, position) in tree_order(&labels) {
+                        let tab = &view.windows[position];
+                        if tab.window_id.is_none() {
+                            continue;
                         }
+                        if tag != group_tag {
+                            if let Some(name) = tag.as_deref() {
+                                group = group.child(tag_row(index, &session.session_id, name));
+                                height += TAG_ROW + 2.;
+                            }
+                            group_tag = tag;
+                        }
+                        let number = s
+                            .settings
+                            .interface
+                            .tab_numbers
+                            .then_some((position + 1, digits));
+                        group = group.child(window_row(s, index, &session.session_id, tab, number));
+                        height += 34.;
                     }
                 }
             }
