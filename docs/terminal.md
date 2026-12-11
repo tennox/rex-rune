@@ -31,7 +31,10 @@ Ctrl+click (⌘-click on macOS) opens an `http`, `https`, `ftp` or `mailto` link
 `xdg-open` (`open` on macOS), whether it is an OSC 8 hyperlink or a URL in the
 text (including one that soft-wraps across rows). Holding Ctrl over a link
 underlines it, shows a hand pointer and, after a moment, a tooltip naming its real
-target, so OSC 8 text cannot disguise where it goes. Ctrl+click works over
+target, so OSC 8 text cannot disguise where it goes. A hyperlink is also
+underlined while at rest when its text does not read as the URL it opens, so a
+label such as *Rex docs* is visibly a link without Ctrl; a label that shows its
+address, and a URL in plain text, are left bare. Ctrl+click works over
 programs that track the mouse too; clicks elsewhere still go to the program. Other
 schemes, `file://` among them, are never opened, since output may come from a
 remote host.

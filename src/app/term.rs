@@ -11,7 +11,7 @@ use super::{
 use ghostty_vt::style::Underline;
 use rex_rune::{
     connection::{Command, Connection},
-    links::Link,
+    links::{Link, find_urls},
     settings::{
         terminal::{LocalEcho, SelectionColor, TerminalConfig},
         typography::{SpacingUnit, Typography},
@@ -1945,6 +1945,9 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
         }
         grid = images(grid, 2);
     }
+    for mark in rest_link_marks(key, frame, start..start + visible, m, body) {
+        grid = grid.child(mark);
+    }
     if let Some((_, link)) = &term.link {
         for mark in link_marks(key, frame, link, start..start + visible, m, body) {
             grid = grid.child(mark);
@@ -2206,6 +2209,80 @@ fn link_marks(
                 )
         })
         .collect()
+}
+
+/// Underlines for hyperlinks at rest, row by row: a label hiding the address it opens
+/// ("Rex docs") is visibly a link without Ctrl, while one that shows the URL it opens and
+/// a URL in plain text are left bare — they already read as links. `rows` is the visible
+/// range, so an underline never moves with scrollback off screen.
+fn rest_link_marks(
+    key: &str,
+    frame: &Frame,
+    rows: std::ops::Range<usize>,
+    m: &Metrics,
+    body: u32,
+) -> Vec<El> {
+    let (cw, ch) = m.cell;
+    let wrapped = |r: usize| frame.wrapped.get(r).copied().unwrap_or(false);
+    let mut marks = Vec::new();
+    for y in rows.clone() {
+        let Some(cells) = frame.cells.get(y) else {
+            continue;
+        };
+        if !cells.iter().any(|cell| cell.link.is_some()) {
+            continue;
+        }
+        // The logical line the row belongs to and each of its cells' byte start in it: a URL
+        // written across the soft wrap starts earlier and still covers where its label begins.
+        let mut first = y;
+        while first > 0 && wrapped(first - 1) {
+            first -= 1;
+        }
+        let mut last = y;
+        while last + 1 < frame.cells.len() && wrapped(last) {
+            last += 1;
+        }
+        let mut line = String::new();
+        let mut starts = vec![0; cells.len()];
+        for r in first..=last {
+            for (c, cell) in frame.cells[r].iter().enumerate() {
+                if r == y {
+                    starts[c] = line.len();
+                }
+                if !cell.spacer_tail {
+                    line.push_str(&cell.text);
+                }
+            }
+        }
+        let urls = find_urls(&line);
+        let mut c0 = 0;
+        while c0 < cells.len() {
+            let Some(uri) = cells[c0].link.clone() else {
+                c0 += 1;
+                continue;
+            };
+            let mut c1 = c0;
+            while c1 + 1 < cells.len() && cells[c1 + 1].link.as_ref() == Some(&uri) {
+                c1 += 1;
+            }
+            if !urls.iter().any(|range| range.contains(&starts[c0])) {
+                let color = RunStyle::of(&cells[c0], frame.bg, body).fg;
+                let width = (c1 + 1 - c0) as f32 * cw;
+                marks.push(
+                    el().key(format!("{key}/rest-link{y}/{c0}"))
+                        .absolute(c0 as f32 * cw, (y - rows.start) as f32 * ch)
+                        .size(width, ch)
+                        .child(
+                            el().absolute(0., ch - 2. - m.leading)
+                                .size(width, 1.)
+                                .fill(rgb(color)),
+                        ),
+                );
+            }
+            c0 = c1 + 1;
+        }
+    }
+    marks
 }
 
 #[cfg(test)]
@@ -2882,6 +2959,37 @@ mod tests {
         rt.frame(0.);
         let help: Vec<String> = rt.elements().into_iter().filter_map(|e| e.help).collect();
         assert_eq!(help, ["Ctrl+click to open https://evil.example/"]);
+    }
+
+    #[test]
+    fn a_link_label_is_underlined_at_rest_unless_it_reads_as_the_url() {
+        let marks = |output: &[u8]| {
+            let mut terminal = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+                cols: 40,
+                rows: 2,
+                ..Default::default()
+            })
+            .unwrap();
+            terminal.vt_write(output);
+            let frame = rex_rune::terminal::Renderer::new()
+                .unwrap()
+                .frame(&terminal)
+                .unwrap();
+            let m = metrics(15.);
+            rest_link_marks("g", &frame, 0..2, &m, MIDNIGHT.card)
+        };
+        // A label hiding its target is underlined…
+        assert_eq!(
+            marks(b"\x1b]8;;https://example.com/\x1b\\Rex docs\x1b]8;;\x1b\\").len(),
+            1
+        );
+        // …one showing the URL it opens is not…
+        assert!(
+            marks(b"\x1b]8;;https://example.com/\x1b\\https://example.com/\x1b]8;;\x1b\\")
+                .is_empty()
+        );
+        // …nor is a URL in plain text with no hyperlink behind it.
+        assert!(marks(b"https://example.com/").is_empty());
     }
 
     #[test]
