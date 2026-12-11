@@ -588,14 +588,30 @@ fn the_primary_selection_is_set_by_selecting_and_pasted_by_a_middle_click() {
 }
 
 #[test]
-fn a_middle_click_pastes_primary_over_a_tracking_program_and_goes_to_it_when_off() {
-    // Tracking (mode 1000) with Primary selection on: the setting answers who owns the
-    // button, so the paste lands and the button never reaches the program (a pointer-motion
-    // report may still travel, since that is not the button).
+fn a_middle_click_goes_to_a_tracking_program_and_shift_pastes_primary() {
+    // Tracking (mode 1000): the program keeps the button, as upstream, and Shift is the
+    // override that pastes the primary selection, as xterm, Ghostty and Alacritty do.
     let mut pane = Pane::new(b"\x1b[?1000hmenu", |ws| {
         ws.settings.terminal.primary_selection = true;
     });
     memory::set("for the pane".into());
+    pane.middle_click(2.);
+    let sent = other_commands(&pane.sent);
+    assert!(
+        sent.iter().any(|c| c.contains("mouse \"press\""))
+            && !sent.iter().any(|c| c.contains("paste")),
+        "{sent:?}"
+    );
+    std::fs::remove_file(&pane.rt.state.settings_path).ok();
+
+    let mut pane = Pane::new(b"\x1b[?1000hmenu", |ws| {
+        ws.settings.terminal.primary_selection = true;
+    });
+    memory::set("for the pane".into());
+    pane.rt.physical_input(rune::PhysicalInput::Modifiers(Mods {
+        shift: true,
+        ..Default::default()
+    }));
     pane.middle_click(2.);
     let sent = other_commands(&pane.sent);
     assert!(
@@ -607,7 +623,7 @@ fn a_middle_click_pastes_primary_over_a_tracking_program_and_goes_to_it_when_off
     );
     std::fs::remove_file(&pane.rt.state.settings_path).ok();
 
-    // The setting off, the default: the program keeps the click, as before.
+    // The setting off, the default: the program keeps the click, Shift or not.
     let mut pane = Pane::new(b"\x1b[?1000hmenu", |_| {});
     memory::set("not for a program".into());
     pane.middle_click(2.);
@@ -1304,7 +1320,7 @@ fn held_selection_and_lost_focus_never_copy() {
 }
 
 #[test]
-fn primary_drag_never_pastes_and_middle_pastes_over_a_tracking_program() {
+fn primary_drag_never_pastes_and_shift_middle_pastes_over_a_tracking_program() {
     let mut pane = Pane::new(b"plain", |s| s.settings.terminal.primary_selection = true);
     let (a, b) = (pane.at(1.), pane.at(10.));
     pane.rt.button_down(a.0, a.1, rune::PointerButton::Middle);
@@ -1316,7 +1332,7 @@ fn primary_drag_never_pastes_and_middle_pastes_over_a_tracking_program() {
         "dragging back is not a click"
     );
 
-    // Over a program that tracks the mouse the setting still owns the button, Shift or not.
+    // Over a program that tracks the mouse, Shift pastes instead of the button reaching it.
     let mut pane = Pane::new(b"\x1b[?1000hmenu", |s| {
         s.settings.terminal.primary_selection = true
     });

@@ -549,8 +549,9 @@ fn pane_card(
                     let cell = s.metrics().cell;
                     let focused = s.focused_key().as_ref() == Some(&k2);
                     let copies = s.settings.terminal.copy_on_selection || s.primary_selection();
-                    // A middle click pastes the primary selection, as Ghostty does, even over a
-                    // program that tracks the mouse: the setting says the button is the user's.
+                    // A middle click pastes the primary selection where the program does not
+                    // track the mouse; over one that does, Shift is the override that pastes,
+                    // as xterm, Ghostty and Alacritty give it.
                     let paste_primary = s.primary_selection();
                     let button = match tx.button() {
                         PointerButton::Primary => "left",
@@ -590,8 +591,9 @@ fn pane_card(
                     let mods = tx.mods();
                     let at = t.cell_at(d.x, d.y, cell);
                     if d.phase == Phase::Down {
-                        t.primary_press = (button == "middle" && (!t.tracking() || paste_primary))
-                            .then_some((d.x, d.y));
+                        t.primary_press =
+                            (button == "middle" && paste_primary && (!t.tracking() || mods.shift))
+                                .then_some((d.x, d.y));
                         if !focused {
                             let _ = t.connection.commands.focus();
                         }
@@ -606,13 +608,9 @@ fn pane_card(
                             t.pressed_link = Some(link.uri);
                             return;
                         }
-                        // Shift keeps local selection, as Ghostty and xterm do. A middle click
-                        // that pastes the primary selection never reaches the program.
-                        if t.tracking()
-                            && !mods.shift
-                            && t.status().live
-                            && !(button == "middle" && paste_primary)
-                        {
+                        // Shift keeps local selection, as Ghostty and xterm do, and over a
+                        // program that tracks the mouse it also makes a middle click paste.
+                        if t.tracking() && !mods.shift && t.status().live {
                             t.clear_selection();
                             t.mouse = Some(MouseGesture { button });
                             t.send_mouse("press", Some(button), at, mods);
