@@ -74,7 +74,10 @@ Without mouse reporting, the wheel sends Up or Down keys to live programs on
 the alternate screen when alternate scrolling (DEC mode 1007) is enabled. This
 lets programs such as ncdu scroll without mouse support. On the primary screen,
 or when a program disables DEC 1007 without enabling mouse reporting, the wheel
-scrolls local history. Shift+wheel and copy mode stay local, and mouse reporting
+scrolls local history. A notch of a mouse wheel moves three rows, whatever the
+font size — except a wheel set to scroll a page at a time, which still moves a
+page — while a trackpad scrolls the rows its gesture passes over.
+Shift+wheel and copy mode stay local, and mouse reporting
 takes priority over the arrow keys.
 
 Right-click opens that pane's menu, even when a terminal program tracks the

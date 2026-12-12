@@ -26,6 +26,12 @@ use rexrs::api::session::Window;
 use rune::{Cursor, El, Phase, PointerButton, PointerEvent, Tx, WheelEvent, col, el, row, text};
 use std::borrow::Cow;
 
+/// Lines one notch of a mouse wheel scrolls (the classic desktop default — Windows'
+/// wheel scroll lines is 3). A notch reaches `on_wheel` as points scaled by the OS line
+/// height (120 on Linux), so deriving lines from `dy` made the jump depend on the cell
+/// height — five rows at a 24pt cell. The raw notch count does not.
+const WHEEL_LINES: f32 = 3.;
+
 /// The area cards are laid out in, in the pane area's own points.
 pub(super) fn inner(s: &Workspace) -> [f32; 4] {
     inner_in(s, s.area)
@@ -777,7 +783,20 @@ fn pane_card(
                         let Some(t) = s.terminals.get_mut(&k3) else {
                             return false;
                         };
-                        t.scroll -= e.dy / (cell.1 * scale);
+                        // A notched wheel moves whole lines, read from the raw notch
+                        // count: `ticks` is present for line-delta wheels and survives
+                        // rune's Shift turn (which zeroes `dy` into `dx` there), so
+                        // one notch scrolls WHEEL_LINES rows — including Shift's
+                        // local turn. Page-granularity notches (`page`: Windows
+                        // WHEEL_PAGESCROLL, DOM_DELTA_PAGE) keep their points — a
+                        // notch is a screenful, not three rows — and so do
+                        // pixel-precise trackpad deltas; both divide by the cell
+                        // height, `unrouted_dy` carrying the vertical under Shift.
+                        let step = match (e.ticks, e.page) {
+                            (Some(ticks), false) => ticks * WHEEL_LINES,
+                            _ => e.unrouted_dy.unwrap_or(e.dy) / (cell.1 * scale),
+                        };
+                        t.scroll -= step;
                         let lines = t.scroll.trunc();
                         if lines != 0. {
                             t.scroll -= lines;
