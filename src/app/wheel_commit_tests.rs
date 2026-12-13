@@ -83,3 +83,67 @@ fn a_wheel_turn_below_one_line_commits_nothing() {
     assert_eq!(wheel(&mut rt, -0.25), 0, "a sub-line delta draws nothing");
     assert!(commands(&sent).is_empty(), "and sends nothing");
 }
+
+#[test]
+fn a_wheel_notch_scrolls_three_rows_whatever_the_cell_height() {
+    // A host-shaped line-delta turn carries both the points (120 on Linux, scaled by
+    // the OS line height) and the raw notch count. The rows come from the notch, so
+    // the jump no longer depends on how tall a cell is.
+    let (mut rt, sent) = fixture(b"scrollback\r\n");
+    let [x, y, _, _] = rect(&rt, "grid:block:a");
+    rt.wheel_event(
+        rune::WheelEvent::new(0., 120.)
+            .at(x + 1., y + 1.)
+            .ticks(Some(1.)),
+    );
+    rt.frame(1. / 60.);
+    assert!(
+        matches!(commands(&sent).as_slice(), [Command::Scroll(-3)],),
+        "one notch must scroll three rows, whatever the cell height"
+    );
+}
+
+#[test]
+fn a_shift_notch_scrolls_locally_from_its_ticks() {
+    // Rune turns a Shift wheel horizontal before the app sees it: the points land in
+    // dx and dy is zeroed, while ticks keeps the notch — the local turn reads it, so
+    // Shift still scrolls this client's copy even over a tracking program.
+    let (mut rt, sent) = fixture(b"tracking\x1b[?1000h");
+    let [x, y, _, _] = rect(&rt, "grid:block:a");
+    rt.wheel_event(
+        rune::WheelEvent::new(120., 0.)
+            .at(x + 1., y + 1.)
+            .ticks(Some(1.))
+            .unrouted_dy(Some(120.))
+            .mods(Mods {
+                shift: true,
+                ..Mods::default()
+            }),
+    );
+    rt.frame(1. / 60.);
+    assert!(
+        matches!(commands(&sent).as_slice(), [Command::Scroll(-3)],),
+        "a Shift notch must still scroll three local rows"
+    );
+}
+
+#[test]
+fn a_page_notch_scrolls_its_points_not_three_rows() {
+    // Windows WHEEL_PAGESCROLL / DOM_DELTA_PAGE keeps `ticks` as the raw notch
+    // count, but a notch there is a screenful: those points still divide by the
+    // cell height instead of collapsing to WHEEL_LINES.
+    let (mut rt, sent) = fixture(b"scrollback\r\n");
+    let [x, y, _, _] = rect(&rt, "grid:block:a");
+    let cell = rt.state.metrics().cell;
+    rt.wheel_event(
+        rune::WheelEvent::new(0., 10. * cell.1)
+            .at(x + 1., y + 1.)
+            .ticks(Some(1.))
+            .page(true),
+    );
+    rt.frame(1. / 60.);
+    assert!(
+        matches!(commands(&sent).as_slice(), [Command::Scroll(-10)],),
+        "a page notch scrolls its points, not three rows"
+    );
+}
