@@ -1,13 +1,30 @@
 use super::*;
 
+mod custom_elision;
 mod elision;
+mod leaf_measure;
 
+pub(in crate::runtime) use custom_elision::{
+    clamped_custom, clamped_custom_with_limit, custom_first_line_width,
+    try_layout_custom_clamped_probe, truncated_custom,
+};
 pub(crate) use elision::Elision;
-pub(in crate::runtime) use elision::{clamped, truncated};
+pub(in crate::runtime) use elision::{
+    clamped, layout_clamped_columns_for_measure, layout_clamped_final, layout_clamped_for_measure,
+    truncated,
+};
 #[cfg(test)]
-pub(in crate::runtime) use elision::last_line_width;
+pub(in crate::runtime) use elision::{clamp_probe_stats, last_line_width, reset_clamp_probe_stats};
 #[cfg(test)]
 use elision::{cut_bounds, has_pill_overlap};
+pub(in crate::runtime) use leaf_measure::{
+    compute_layout_mut, compute_layout_with_trailing, compute_layout_with_trailing_for_solve,
+    compute_layout_with_trailing_live, compute_layout_with_trailing_masked,
+    compute_layout_with_trailing_mut, compute_subtree_layout_with_trailing,
+    layout_masked_secure_snapshot, layout_secure_placeholder,
+};
+#[cfg(test)]
+use leaf_measure::placeholder_height;
 
 pub(in crate::runtime) trait CeilTo {
     fn ceil_to(self, scale: f32) -> f32;
@@ -93,20 +110,49 @@ pub(in crate::runtime) fn line_alignment(spec: &TextSpec) -> parley::Alignment {
 /// The rectangle a text node's laid-out lines cover inside its drawn box `r` (logical points),
 /// and the layout origin its glyphs are placed from. Lines aligned inside a wrap width count
 /// from their own offsets, so the rect hugs the text rather than the box.
-pub(in crate::runtime) fn text_extent(n: &Node, spec: &TextSpec, layout: TextFlow<'_>, r: [f32; 4], scale: f32) -> (MRect, [f32; 2]) {
-    let (x0, x1) = (r[0] + n.inset[0], r[0] + r[2] - n.inset[2]);
-    let (y0, y1) = (r[1] + n.inset[1], r[1] + r[3] - n.inset[3]);
+pub(in crate::runtime) fn text_extent(inset: [f32; 4], spec: &TextSpec, layout: TextFlow<'_>, r: [f32; 4], scale: f32) -> (MRect, [f32; 2]) {
+    let (x0, x1) = (r[0] + inset[0], r[0] + r[2] - inset[2]);
+    let (y0, y1) = (r[1] + inset[1], r[1] + r[3] - inset[3]);
     let (lo, hi) = layout.extent().unwrap_or((0.0, layout.full_width()));
     let th = text_height(spec, layout, scale) / scale;
-    let origin = [text_x(spec, x0, x1, layout.full_width() / scale, layout.flow()), text_y(spec, y0, y1, th)];
+    let origin = [text_x_flow(spec, x0, x1, layout.full_width() / scale, layout, 1.0 / scale), text_y(spec, y0, y1, th)];
     let x = origin[0] + lo / scale;
     (MRect::new(x, origin[1], ((hi - lo) / scale).min(x1 - x).max(0.0),
         th.min((y1 - y0).max(0.0))), origin)
 }
 
-/// Where a `width`-wide text line starts between `x0` and `x1`. Wrapped text aligns each line
-/// inside the wrap width itself, so it starts at `x0`. A right-to-left paragraph (`flow`, its
-/// layout's base level) starts at its right edge; wrapped, its lines already end there.
+/// The wrap advance (in device px) that Parley aligned a wrapped layout against, or `None` when
+/// unavailable (empty, unconstrained, multi-column, or custom measurer layouts).
+fn layout_wrap_width(flow: TextFlow<'_>) -> Option<f32> {
+    let valid = |w: f32| w.is_finite() && w > 0.0 && w < 1e6;
+    match flow {
+        TextFlow::Single(l) => Some(l.layout_max_advance()).filter(|&w| valid(w)),
+        TextFlow::Paragraphs(p) => p
+            .paragraphs
+            .iter()
+            .find_map(|q| Some(q.layout.layout_max_advance()).filter(|&w| valid(w))),
+        TextFlow::Columns(_) | TextFlow::Custom(_) => None,
+    }
+}
+
+/// Like [`text_x`], using `flow`'s Parley wrap advance (scaled by `to_box`) for wrapped RTL
+/// `Align::Start` lines so short lines never double-align past `x1` while mid-spring width
+/// differences stay pinned flush to `x1`.
+pub(in crate::runtime) fn text_x_flow(spec: &TextSpec, x0: f32, x1: f32, width: f32, flow: TextFlow<'_>, to_box: f32) -> f32 {
+    let dir = flow.flow();
+    if line_alignment(spec) != parley::Alignment::Start {
+        return x0;
+    }
+    if dir == crate::el::Flow::Rtl && spec.wrap {
+        return layout_wrap_width(flow).map_or(x0, |w| x1 - w * to_box);
+    }
+    text_x(spec, x0, x1, width, dir)
+}
+
+/// Where a `width`-wide text line starts between `x0` and `x1`. Wrapped text with non-start
+/// alignment aligns each line inside the wrap width itself, so it starts at `x0`. A right-to-left
+/// paragraph (`flow`, its layout's base level) starts at its right edge; wrapped RTL lines use
+/// [`text_x_flow`] to align against the layout's wrap advance rather than `full_width`.
 pub(in crate::runtime) fn text_x(spec: &TextSpec, x0: f32, x1: f32, width: f32, flow: crate::el::Flow) -> f32 {
     use crate::el::Flow;
     if line_alignment(spec) != parley::Alignment::Start || (flow == Flow::Rtl && spec.wrap) {
@@ -155,10 +201,12 @@ impl Node {
     /// Whether the text shows less than its whole content: cut by `El::truncate` or a line
     /// clamp, or running past its box under `El::truncate_fade`. A fade keeps the whole
     /// content in its layout, so it has no [`Elision`]; it only reads as cut.
-    pub(crate) fn text_cut(&self, scale: f32) -> bool {
-        self.elided.is_some()
-            || self.text().is_some_and(|t| t.truncate || t.truncate_fade) && self.run_layout.is_none()
-                && self.text_layout().is_some_and(|l| l.view().full_width() > (self.local.w - self.inset[0] - self.inset[2]).max(0.0) * scale + 0.5)
+    pub(crate) fn text_cut(&self, tables: &types::NodeTables, scale: f32) -> bool {
+        self.elided.is_some() || {
+            let ins = tables.node_inset(self);
+            self.text().is_some_and(|t| t.truncate || t.truncate_fade) && self.run_layout.is_none()
+                && self.text_layout().is_some_and(|l| l.view().full_width() > (self.local.w - ins[0] - ins[2]).max(0.0) * scale + 0.5)
+        }
     }
 }
 
@@ -173,7 +221,7 @@ pub(in crate::runtime) fn release_kept_layouts(
     taffy: &LayoutEngine,
     text: &mut TextSystem,
     reused: &[memo_reuse::ReusedSpan],
-    released_layouts: &mut Vec<Option<(NodeId, crate::text::LayoutId)>>,
+    released_layouts: &mut Vec<Option<(NodeId, apply_scratch::ReleasedLayoutId)>>,
 ) {
     if released_layouts.len() != old.len() {
         released_layouts.clear();
@@ -213,16 +261,23 @@ pub(in crate::runtime) fn release_kept_layouts(
         let idx = oi;
         let o = &mut old[idx];
         oi += 1;
-        let Some(now_idx) = taffy.mounted_node_index(o.id.0) else { continue };
         if !o.has_text() { continue; }
+        let Some(now_idx) = taffy.mounted_node_index(o.id.0) else { continue };
         let laid = o.take_text_layout();
         let Some(was) = o.text_spec() else { continue };
-        if let Some(TextLayout::Single(ref l)) = laid
-            && let Some(lid) = text.layout_id(l)
-        {
-            released_layouts[idx] = Some((o.id, lid));
+        match laid {
+            Some(TextLayout::Single(ref l)) => {
+                let id = text.layout_id(l).and_then(std::num::NonZeroU64::new);
+                let addr = std::ptr::from_ref(&**l).addr();
+                released_layouts[idx] = Some((o.id, apply_scratch::ReleasedLayoutId::Single { id, addr }));
+            }
+            Some(TextLayout::Paragraphs(ref p)) if !p.waiting() => {
+                released_layouts[idx] = Some((o.id, apply_scratch::ReleasedLayoutId::Paragraphs(p.id())));
+            }
+            _ => {}
         }
         let Some(next) = nodes.get_mut(now_idx).filter(|n| n.id == o.id) else { continue };
+        let was_paragraphs = matches!(laid, Some(TextLayout::Paragraphs(_)));
         // A by-paragraph field lays its next text out from this one, keeping the paragraphs
         // they share; measuring reads it there, and laying the text out replaces it.
         if next.text_layout().is_none()
@@ -230,8 +285,20 @@ pub(in crate::runtime) fn release_kept_layouts(
             && let Some(l @ TextLayout::Paragraphs(_)) = laid
         {
             next.set_text_layout(Some(l));
+        } else if can_carry_single_line_across_rebuild(o, was, next, text.text_epoch())
+            && let Some(l @ (TextLayout::Single(_) | TextLayout::Custom(_))) = laid
+        {
+            let ep = o.text_epoch();
+            next.set_text_layout(Some(l));
+            next.set_text_epoch(ep);
         }
-        if let (Some((_, shape)), Some(now)) = (was.shape(), next.text_spec()) && now.shape() != was.shape() && edited(was.display_str(o.input.as_deref()), now.display_str(next.input.as_deref())) {
+        // `ParagraphLayout` shapes each paragraph under its own key (not `TextSystem::shapes`),
+        // so skip the full-document `edited()` memcmp and `supersede` sweep for paragraph layouts.
+        if !was_paragraphs
+            && let (Some((_, shape)), Some(now)) = (was.shape(), next.text_spec())
+            && now.shape() != was.shape()
+            && edited(was.display_str(o.input.as_deref()), now.display_str(next.input.as_deref()))
+        {
             text.supersede(shape);
         }
     }
@@ -264,14 +331,15 @@ pub(in crate::runtime) fn text_width_sensitive(spec: &TextSpec) -> bool {
 
 /// Content width `(local.w - inset[0] - inset[2]).max(0.0)` of `n`.
 #[inline]
-pub(in crate::runtime) fn content_width(n: &Node) -> f32 {
-    (n.local.w - n.inset[0] - n.inset[2]).max(0.0)
+pub(in crate::runtime) fn content_width(n: &Node, tables: &types::NodeTables) -> f32 {
+    let ins = tables.node_inset(n);
+    (n.local.w - ins[0] - ins[2]).max(0.0)
 }
 
 /// Whether `spec` uses sequential multi-column layout whose column breaks depend on box height
 /// and that content height changed between `old` and `cur`.
 #[inline]
-pub(in crate::runtime) fn seq_columns_height_changed(spec: &TextSpec, old: &Node, cur: &Node) -> bool {
+pub(in crate::runtime) fn seq_columns_height_changed(spec: &TextSpec, old: &Node, cur: &Node, tables: &types::NodeTables) -> bool {
     if !(spec.wrap
         && !spec.truncate
         && !spec.truncate_fade
@@ -280,9 +348,16 @@ pub(in crate::runtime) fn seq_columns_height_changed(spec: &TextSpec, old: &Node
     {
         return false;
     }
-    let old_h = (old.local.h > 0.0).then(|| (old.local.h - old.inset[1] - old.inset[3]).max(0.0));
-    let new_h = (cur.local.h > 0.0).then(|| (cur.local.h - cur.inset[1] - cur.inset[3]).max(0.0));
+    let (oi, ci) = (tables.node_inset(old), tables.node_inset(cur));
+    let old_h = (old.local.h > 0.0).then(|| (old.local.h - oi[1] - oi[3]).max(0.0));
+    let new_h = (cur.local.h > 0.0).then(|| (cur.local.h - ci[1] - ci[3]).max(0.0));
     old_h != new_h
+}
+
+#[inline]
+fn laid_content_width(old: &Node, tables: &types::NodeTables, reflow: Option<tracks::ReflowState>) -> f32 {
+    let ins = tables.node_inset(old);
+    (reflow.map_or(old.local.w, |r| r.width) - ins[0] - ins[2]).max(0.0)
 }
 
 /// Whether a live text node moved from `old` can keep its preserved `text_layout`.
@@ -291,12 +366,15 @@ pub(in crate::runtime) fn can_keep_live_text_layout(
     node: &Node,
     spec: &TextSpec,
     old: &Node,
+    tables: &types::NodeTables,
     w: f32,
     epoch_stale: bool,
+    reflow: Option<tracks::ReflowState>,
 ) -> bool {
     node.text_layout().is_some()
         && !epoch_stale
-        && (!text_width_sensitive(spec) || content_width(old) == w)
+        && !reflow.is_some_and(|r| r.live)
+        && (!text_width_sensitive(spec) || laid_content_width(old, tables, reflow) == w)
 }
 
 /// Drops a preserved non-paragraph layout so `TextSystem`'s cache holds the sole `Rc` reference
@@ -309,342 +387,247 @@ pub(in crate::runtime) fn release_non_paragraph_layout(node: &mut Node) {
     }
 }
 
+#[inline]
+fn same_single_line_cold_attrs(was: &TextSpec, now: &TextSpec) -> bool {
+    let wc = was.cold.get();
+    let nc = now.cold.get();
+    if wc.is_none() && nc.is_none() {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (wc, nc)
+        && std::ptr::eq(a, b)
+    {
+        return a.rare.get().is_none_or(|r| {
+            r.live.is_none()
+                && r.advance_in.is_none()
+                && r.positioned.is_none()
+                && r.text_path.is_none()
+        });
+    }
+    was.cold.live.is_none()
+        && now.cold.live.is_none()
+        && was.cold.advance_in.is_none()
+        && now.cold.advance_in.is_none()
+        && was.positioned().is_none()
+        && now.positioned().is_none()
+        && !was.has_text_path()
+        && !now.has_text_path()
+        && was.cold.text_indent.to_bits() == now.cold.text_indent.to_bits()
+        && was.cold.hanging_indent == now.cold.hanging_indent
+        && was.cold.blocks == now.cold.blocks
+        && was.cold.code_block_style == now.cold.code_block_style
+        && was.cold.line_layouts.len() == now.cold.line_layouts.len()
+        && was
+            .cold
+            .line_layouts
+            .iter()
+            .zip(&now.cold.line_layouts)
+            .all(|(a, b)| a.hash_bits() == b.hash_bits())
+        && was.cold.middle_truncate == now.cold.middle_truncate
+}
+
+/// Whether an unchanged un-elided `!spec.wrap` layout on `old` can be carried onto rebuilt
+/// `next` across a non-memo `Rebuild`.
+#[inline]
+fn can_carry_single_line_across_rebuild(
+    old: &Node,
+    was: &TextSpec,
+    next: &Node,
+    cur_text_epoch: u64,
+) -> bool {
+    if old.elided.is_some()
+        || old.text_epoch() != cur_text_epoch
+        || old.input.is_some()
+        || next.input.is_some()
+        || old.is_secure()
+        || old.in_secure()
+        || next.is_secure()
+        || next.in_secure()
+        || next.text_layout().is_some()
+    {
+        return false;
+    }
+    let Some(now) = next.text_spec() else { return false };
+    !was.wrap
+        && !now.wrap
+        && !was.by_line
+        && !now.by_line
+        && !was.redacted
+        && !now.redacted
+        && was.shape().is_some()
+        && was.shape() == now.shape()
+        && was.align == now.align
+        && was.truncate == now.truncate
+        && was.truncate_fade == now.truncate_fade
+        && was.max_lines == now.max_lines
+        && was.exact_lines == now.exact_lines
+        && was.elide() == now.elide()
+        && was.spans.is_empty() == now.spans.is_empty()
+        && was.content == now.content
+        && (TextSpec::style_ptr_eq(was, now) || was.style == now.style)
+        && same_single_line_cold_attrs(was, now)
+}
+
+/// Whether an un-elided `!spec.wrap` single-line layout still fits at content width `w` without
+/// triggering `truncated` / `clamped` elision (matching `lay_out_text_inner` and
+/// `elide_custom_layout` exactly).
+#[inline]
+pub(in crate::runtime) fn single_line_fits_without_elision(
+    layout: &TextLayout,
+    spec: &TextSpec,
+    w: f32,
+    scale: f32,
+) -> bool {
+    let end_mode = || {
+        spec.elide() == crate::el::Elide::End
+            || (spec.elide() == crate::el::Elide::Middle
+                && spec
+                    .cold
+                    .get()
+                    .and_then(|c| c.middle_truncate.as_ref())
+                    .and_then(|m| m.tail_graphemes)
+                    == Some(0))
+    };
+    match layout {
+        TextLayout::Single(l) => {
+            let max_w = w * scale;
+            if spec.truncate {
+                let trunc_w = l
+                    .get(0)
+                    .map_or(l.full_width(), |ln| ln.metrics().indent + ln.metrics().advance);
+                if trunc_w > max_w + 0.5 {
+                    return false;
+                }
+            }
+            let lines = spec.max_lines as usize;
+            if lines > 0 {
+                if l.len() > lines {
+                    return false;
+                }
+                if end_mode() {
+                    if elision::last_line_width(l, lines) > max_w + 0.5 {
+                        return false;
+                    }
+                } else if !l.lines().all(|line| {
+                    let m = line.metrics();
+                    let room = (m.inline_max_coord - m.inline_min_coord).min(max_w);
+                    m.indent + m.advance - m.hanging_advance <= room + 0.5
+                }) {
+                    return false;
+                }
+            }
+            true
+        }
+        TextLayout::Custom(c) => {
+            if c.scale.to_bits() != scale.to_bits() {
+                return false;
+            }
+            let max_w = w.max(0.0) * c.scale;
+            if spec.truncate && custom_first_line_width(c) > w * c.scale + 0.5 {
+                return false;
+            }
+            let lines = spec.max_lines as usize;
+            if lines > 0 {
+                let n = c.measured.lines.len();
+                if n > lines {
+                    return false;
+                }
+                let line_adv = |line: &crate::text::MeasuredLine| {
+                    let adv = if line.advance.is_finite() { line.advance.max(0.0) } else { 0.0 };
+                    adv * c.scale
+                };
+                if end_mode() {
+                    let last_w = n
+                        .min(lines)
+                        .checked_sub(1)
+                        .map_or(0.0, |i| line_adv(&c.measured.lines[i]));
+                    if last_w > max_w + 0.5 {
+                        return false;
+                    }
+                } else if !c.measured.lines.iter().all(|line| line_adv(line) <= max_w + 0.5) {
+                    return false;
+                }
+            }
+            true
+        }
+        TextLayout::Paragraphs(_) | TextLayout::Columns(_) => false,
+    }
+}
+
 /// Whether a non-live text node moved from `old` can keep its preserved `text_layout` and
 /// `elided` state without calling `lay_out_text` again.
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(in crate::runtime) fn can_keep_reused_text_layout(
     node: &Node,
     spec: &TextSpec,
     old: &Node,
+    tables: &types::NodeTables,
+    w: f32,
+    scale: f32,
+    epoch_stale: bool,
+    reflow: Option<tracks::ReflowState>,
+) -> bool {
+    let Some(layout) = node.text_layout() else { return false };
+    if epoch_stale
+        || reflow.is_some_and(|r| r.live)
+        || node.input.is_some()
+        || spec.redacted
+        || node.is_secure()
+        || node.in_secure()
+        || spec.cold.advance_in.is_some()
+        || spec.shape().is_none_or(|(sb, _)| sb != scale.to_bits())
+        || seq_columns_height_changed(spec, old, node, tables)
+    {
+        return false;
+    }
+    if laid_content_width(old, tables, reflow) == w {
+        if !spec.wrap && node.elided.is_none() && (spec.truncate || spec.max_lines > 0) {
+            return single_line_fits_without_elision(layout, spec, w, scale);
+        }
+        return true;
+    }
+    if !text_width_sensitive(spec) {
+        return spec.align == Align::Start;
+    }
+    !spec.wrap
+        && node.elided.is_none()
+        && spec.align == Align::Start
+        && reflow.is_none()
+        && single_line_fits_without_elision(layout, spec, w, scale)
+}
+
+/// Whether a non-memo-reused text node that already carries an un-elided `!spec.wrap` layout
+/// (transferred across a non-memo `Rebuild` in `release_kept_layouts` or stored during Taffy
+/// leaf measurement) can skip `lay_out_text` at final content width `w`.
+#[inline]
+pub(in crate::runtime) fn can_keep_carried_single_line_layout(
+    node: &Node,
+    spec: &TextSpec,
     w: f32,
     scale: f32,
     epoch_stale: bool,
 ) -> bool {
-    node.text_layout().is_some()
-        && !epoch_stale
+    let Some(layout) = node.text_layout() else { return false };
+    !epoch_stale
+        && !spec.wrap
+        && node.elided.is_none()
         && node.input.is_none()
         && !spec.redacted
         && !node.is_secure()
+        && !node.in_secure()
+        && spec.cold.live.is_none()
         && spec.cold.advance_in.is_none()
+        && spec.positioned().is_none()
+        && !spec.has_text_path()
         && spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
-        && (!text_width_sensitive(spec) || content_width(old) == w)
-        && !seq_columns_height_changed(spec, old, node)
+        && matches!(layout, TextLayout::Single(_) | TextLayout::Custom(_))
+        && (!text_width_sensitive(spec) || single_line_fits_without_elision(layout, spec, w, scale))
 }
 
-/// Lays out the flattened tree in `room`, releasing any preserved non-live, non-paragraph text
-/// layout on leaves Taffy actually re-measures.
-pub(in crate::runtime) fn compute_layout_mut(
-    taffy: &mut LayoutEngine,
-    root: SlotId,
-    room: Size<AvailableSpace>,
-    nodes: &mut [Node],
-    text: &mut TextSystem,
-    scale: f32,
-) {
-    compute_layout_with_trailing_mut(taffy, root, room, nodes, text, scale, &[]);
-}
-
-/// Lays out the flattened tree in `room`, using pre-measured `trailing_sizes` for text leaves
-/// with [`El::trailing_on_last_line`](crate::El::trailing_on_last_line).
-pub(in crate::runtime) fn compute_layout_with_trailing(
-    taffy: &mut LayoutEngine,
-    root: SlotId,
-    room: Size<AvailableSpace>,
-    nodes: &[Node],
-    text: &mut TextSystem,
-    scale: f32,
-    trailing_sizes: &[(usize, [f32; 2])],
-) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), text, scale, trailing_sizes);
-}
-
-/// Like [`compute_layout_with_trailing`], releasing any preserved non-live, non-paragraph text
-/// layout on leaves Taffy actually re-measures so `TextSystem`'s cache holds the sole `Rc`
-/// reference and can re-break in place without cloning shaped runs.
-pub(in crate::runtime) fn compute_layout_with_trailing_mut(
-    taffy: &mut LayoutEngine,
-    root: SlotId,
-    room: Size<AvailableSpace>,
-    nodes: &mut [Node],
-    text: &mut TextSystem,
-    scale: f32,
-    trailing_sizes: &[(usize, [f32; 2])],
-) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes), text, scale, trailing_sizes);
-}
-
-/// Like [`compute_layout_with_trailing`], rooted at an interior definite-sized ancestor
-/// preserving its parent-space origin.
-pub(in crate::runtime) fn compute_subtree_layout_with_trailing(
-    taffy: &mut LayoutEngine,
-    subroot: SlotId,
-    room: Size<AvailableSpace>,
-    nodes: &[Node],
-    text: &mut TextSystem,
-    scale: f32,
-    trailing_sizes: &[(usize, [f32; 2])],
-) {
-    compute_layout_inner(taffy, subroot, room, true, NodesRef::Shared(nodes), text, scale, trailing_sizes);
-}
-
-enum NodesRef<'a> {
-    Shared(&'a [Node]),
-    Mut(&'a mut [Node]),
-}
-
-impl NodesRef<'_> {
-    #[inline]
-    fn as_slice(&self) -> &[Node] {
-        match self {
-            Self::Shared(s) => s,
-            Self::Mut(m) => m,
-        }
-    }
-
-    #[inline]
-    fn drop_kept_for_measure(&mut self, i: usize) {
-        if let Self::Mut(nodes) = self {
-            let n = &mut nodes[i];
-            if n.text_spec().is_some_and(|t| t.cold.live.is_none() && t.positioned().is_none() && t.cold.advance_in.is_none())
-                && n.text_layout().is_some_and(|l| !matches!(l, TextLayout::Paragraphs(_)))
-            {
-                n.set_text_layout(None);
-                n.set_elided(None);
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compute_layout_inner(
-    taffy: &mut LayoutEngine,
-    root: SlotId,
-    room: Size<AvailableSpace>,
-    subtree: bool,
-    mut nodes: NodesRef<'_>,
-    text: &mut TextSystem,
-    scale: f32,
-    trailing_sizes: &[(usize, [f32; 2])],
-) {
-    text.forget_diff();
-    let measure = |inputs: taffy::tree::LayoutInput, ctx: Option<usize>, style: &CompactStyle| {
-        let want_baseline = inputs.run_mode == taffy::tree::RunMode::PerformLayout;
-        let mut leaf_baseline: Option<(f32, f32)> = None;
-        let mut out = rune_taffy::compute_leaf_layout(inputs, style, |known, avail| {
-            let Some(i) = ctx else { return Size::ZERO };
-            nodes.drop_kept_for_measure(i);
-            let nodes = nodes.as_slice();
-            let Some(spec) = nodes[i].text() else {
-                return picture_size(known, avail, nodes[i].cold.get().and_then(|c| c.pixel_aspect).unwrap_or(0.0));
-            };
-            if let Some(pt) = spec.positioned() {
-                let [iw, ih] = pt.view_box_size().unwrap_or_else(|| {
-                    let [bx, by, bw, bh] = pt.bounds();
-                    [(bx + bw).max(0.0), (by + bh).max(0.0)]
-                });
-                return Size { width: known.width.unwrap_or(iw), height: known.height.unwrap_or(ih) };
-            }
-            // `known` is the border box; `avail` is already the content box (known or styled
-            // size, clamped, less padding and border), which is what `lay_out_text` wraps at.
-            let w = if spec.wrap {
-                match avail.width {
-                    AvailableSpace::Definite(w) => Some(w.max(0.0)),
-                    AvailableSpace::MinContent => Some(0.0),
-                    AvailableSpace::MaxContent => None,
-                }
-            } else {
-                None
-            };
-            if let Some((run, at)) = &spec.cold.advance_in {
-                let r = text.run_layout(run, spec.style, scale);
-                if let Some(w) = r.advance(*at, scale) {
-                    let th = crate::text::spec_height(&r.layout, spec.style, scale, spec.exact_lines) / scale;
-                    if want_baseline
-                        && let Some(b) = r.layout.get(0).map(|line| line.metrics().baseline / scale).filter(|b| b.is_finite())
-                    {
-                        leaf_baseline = Some((b, th));
-                    }
-                    return Size {
-                        width: known.width.unwrap_or(w),
-                        height: known.height.unwrap_or(th),
-                    };
-                }
-            }
-            let live_ph = if spec.cold.live.is_some() && !spec.cold.live_reflow {
-                nodes[i].cold.get().and_then(|c| c.live_placeholder.as_deref())
-            } else {
-                None
-            };
-            if let Some(ph) = live_ph
-                && !spec.wrap
-                && let Some((sb, ep, mut lw, lh)) = ph.single_line_size
-                && sb == scale.to_bits()
-                && ep == text.text_epoch()
-            {
-                if (spec.truncate || spec.truncate_fade || spec.max_lines > 0)
-                    && let AvailableSpace::Definite(a) = avail.width
-                {
-                    lw = lw.min(a);
-                }
-                if want_baseline && let Some(b) = ph.single_line_baseline {
-                    leaf_baseline = Some((b, lh));
-                }
-                return Size {
-                    width: known.width.unwrap_or(lw),
-                    height: known.height.unwrap_or(lh),
-                };
-            }
-            let is_input = nodes[i].input.is_some();
-            let laid = if let Some(ph) = live_ph {
-                let mut input = spec.as_text_input(scale, false);
-                input.content = &ph.content;
-                input.inline_boxes = &ph.inline_boxes;
-                input.shape_key = ph.shape.filter(|s| s.0 == scale.to_bits()).map(|s| s.1);
-                TextLayout::Single(text.layout_live_spec(&input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start))
-            } else if spec.cold.live.is_some()
-                && !spec.wrap
-                && nodes[i].elided.is_none()
-                && nodes[i].text_epoch() == text.text_epoch()
-                && let Some(existing) = nodes[i].text_layout()
-            {
-                existing.clone()
-            } else if spec.cold.live.is_some()
-                && nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some())
-            {
-                TextLayout::Single(text.layout_live_spec(&spec.as_text_input(scale, false), scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start))
-            } else if !is_input && spec.wrap && !spec.truncate && !spec.truncate_fade && spec.cold.text_columns.is_active() {
-                let cols = spec.cold.text_columns;
-                let break_w = w.map(|w| if w == 0.0 { 0.0 } else { w * scale + FIT_SLACK * cols.count() as f32 });
-                let track_w = w.map(|w| w * scale);
-                let col_h = (cols.column_policy() == crate::text::ColumnPolicy::Sequential).then(|| {
-                    let constrained = known.height.is_some()
-                        || !style.size().height.is_auto()
-                        || !style.max_size().height.is_auto();
-                    if !constrained {
-                        return None;
-                    }
-                    match avail.height {
-                        AvailableSpace::Definite(h) => Some(h.max(0.0) * scale),
-                        _ => known.height.map(|h| (h - nodes[i].inset[1] - nodes[i].inset[3]).max(0.0) * scale),
-                    }
-                }).flatten();
-                TextLayout::Columns(text.layout_text_columns(
-                    &spec.as_text_input(scale, false),
-                    cols,
-                    scale,
-                    break_w,
-                    track_w,
-                    col_h,
-                    spec.max_lines as usize,
-                    parley::Alignment::Start,
-                ))
-            } else if text.has_measurer() {
-                let input = spec.as_text_input_with(nodes[i].input.as_deref(), scale);
-                let tw = if spec.wrap {
-                    match avail.width {
-                        AvailableSpace::Definite(a) => crate::text::TextWidth::AtMost(a.max(0.0)),
-                        AvailableSpace::MinContent => crate::text::TextWidth::MinContent,
-                        AvailableSpace::MaxContent => crate::text::TextWidth::MaxContent,
-                    }
-                } else {
-                    crate::text::TextWidth::MaxContent
-                };
-                text.try_layout_custom(&input, tw, plain_wrap(spec), parley::Alignment::Start, spec.exact_lines, scale)
-                    .unwrap_or_else(|| text.layout_text(&input, is_input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start, nodes[i].text_layout()))
-            } else {
-                text.layout_text(&spec.as_text_input_with(nodes[i].input.as_deref(), scale), is_input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start, nodes[i].text_layout())
-            };
-            let l = laid.view();
-            // Spaces hanging past a wrapped line's end take no room, as in CSS.
-            let mut lw = text_width(if w.is_some() { l.width() } else { l.full_width() }) / scale;
-            let text_h = text_height(spec, l, scale) / scale;
-            if want_baseline && let Some(base_px) = l.first_baseline() {
-                leaf_baseline = Some((base_px / scale, text_h));
-            }
-            let mut lh = text_h;
-            if let Some(trailing) = spec.cold.trailing_last_line
-                && let Some(single) = laid.single()
-                && let Some([child_w, child_h]) = inline::trailing_size(trailing_sizes, i)
-            {
-                let cw = match avail.width {
-                    AvailableSpace::Definite(a) => Some(a.max(0.0)),
-                    AvailableSpace::MinContent => Some(0.0),
-                    AvailableSpace::MaxContent => None,
-                };
-                let tp = inline::trailing_layout(
-                    single,
-                    spec,
-                    nodes[i].flow,
-                    Some(spec.display_str(nodes[i].input.as_deref())),
-                    trailing.gap,
-                    child_w,
-                    child_h,
-                    cw,
-                    scale,
-                );
-                lw = lw.max(tp.min_width);
-                lh = tp.total_height;
-            }
-            if (spec.truncate || spec.truncate_fade || spec.max_lines > 0)
-                && let AvailableSpace::Definite(a) = avail.width
-            {
-                lw = lw.min(a);
-            }
-            if known.height.is_none()
-                && !matches!(l, TextFlow::Custom(_))
-                && let Some(inp) = nodes[i].input.as_deref()
-            {
-                lh = lh.max(placeholder_height(text, inp, spec, scale, w) / scale);
-            }
-            Size {
-                width: known.width.unwrap_or(lw),
-                height: known.height.unwrap_or(lh),
-            }
-        });
-        if let (Some(i), Some((base_pt, text_h_pt))) = (ctx, leaf_baseline)
-            && let Some(spec) = nodes.as_slice()[i].text_spec()
-        {
-            let (top_inset, bottom_inset) = vertical_inset(style, inputs.parent_size.width);
-            let origin_y = text_y(spec, top_inset, out.size.height - bottom_inset, text_h_pt);
-            let b = origin_y + base_pt;
-            if b.is_finite() {
-                out.baselines = taffy::tree::Baselines::from_first(Some(b));
-            }
-        }
-        out
-    };
-    if subtree {
-        taffy.compute_subtree_layout(root, room, measure);
-    } else {
-        taffy.compute_layout(root, room, measure);
-    }
-}
-
-/// Resolved `(top, bottom)` padding + border inset in points for a leaf node, matching
-/// `taffy::compute_leaf_layout` (percentage insets resolve against the parent's width).
-#[inline]
-fn vertical_inset(style: &CompactStyle, parent_width: Option<f32>) -> (f32, f32) {
-    use taffy::util::ResolveOrZero as _;
-    let pad = taffy::style::CoreStyle::padding(style);
-    let border = taffy::style::CoreStyle::border(style);
-    let top = pad.top.resolve_or_zero(parent_width, |_, _| 0.0)
-        + border.top.resolve_or_zero(parent_width, |_, _| 0.0);
-    let bottom = pad.bottom.resolve_or_zero(parent_width, |_, _| 0.0)
-        + border.bottom.resolve_or_zero(parent_width, |_, _| 0.0);
-    (top, bottom)
-}
-
-/// A measured picture's size (`flatten::Picture::Measured`): the side it's given, and the other
-/// from its image's `ratio`; with neither given, as wide as its room.
-fn picture_size(known: Size<Option<f32>>, avail: Size<AvailableSpace>, ratio: f32) -> Size<f32> {
-    if ratio <= 0.0 { return Size { width: known.width.unwrap_or(0.0), height: known.height.unwrap_or(0.0) }; }
-    let room = match avail.width {
-        AvailableSpace::Definite(w) => Some(w.max(0.0)),
-        _ => None,
-    };
-    let width = known.width.or(known.height.map(|h| h * ratio)).or(room).unwrap_or(0.0);
-    Size { width, height: known.height.unwrap_or(width / ratio) }
-}
+/// Prior single-layout identity and elision recorded when a live-size measure drops a node's layout.
+pub(in crate::runtime) type ReleasedText = (Option<crate::text::LayoutId>, Option<(usize, usize)>);
+pub(in crate::runtime) type ReleasedTextMap = HashMap<usize, ReleasedText>;
 
 /// Whether an input field currently shows a multi-line placeholder whose wrapped height
 /// contributes to its intrinsic layout height.
@@ -708,7 +691,7 @@ pub(in crate::runtime) fn placeholder_options(
     let pl_align = if wraps { line_alignment(spec) } else { parley::Alignment::Start };
     // A by-paragraph field's placeholder is a `dir="auto"` text of its own, as
     // Desktop's composer draws it: in its own direction, its field's padding with it.
-    let own = spec.by_paragraph_for(spec.display_str(Some(inp)), true);
+    let own = !inp.single_line && spec.by_paragraph_for(spec.display_str(Some(inp)), true);
     match spec.dir() {
         crate::el::TextDir::ByteOrder => crate::text::RichLayoutOptions::new().byte_order(true),
         crate::el::TextDir::Fixed(f) if !own => crate::text::RichLayoutOptions::new().flow(Some(f)),
@@ -744,37 +727,6 @@ pub(in crate::runtime) fn placeholder_measure_key(
     spec.exact_lines.hash(&mut h);
     std::mem::discriminant(&spec.dir()).hash(&mut h);
     h.finish() | 1
-}
-
-/// Laid-out height (device px) of an empty multi-line field's placeholder at `width_pt`, matching
-/// `paint_text_field` (respecting `max_lines`, `line_height_mode`, and `Block::Code` vertical
-/// spacing). Returns `0.0` for single-line, non-empty, IME-composing, or placeholder-less fields.
-fn placeholder_height(
-    text: &mut TextSystem,
-    inp: &crate::el::InputSpec,
-    spec: &TextSpec,
-    scale: f32,
-    width_pt: Option<f32>,
-) -> f32 {
-    if !measures_placeholder(inp) {
-        return 0.0;
-    }
-    let wraps = placeholder_wraps(spec, inp);
-    let wrap = if wraps {
-        let indent = placeholder_indent(spec, scale);
-        width_pt.map(|w| (w * scale - indent).max(0.0) + FIT_SLACK)
-    } else {
-        None
-    };
-    let style = inp.placeholder_style.unwrap_or(spec.style);
-    let options = placeholder_options(spec, inp, wraps);
-    let l = text.layout_rich_with(&inp.placeholder, &[], style, scale, wrap, options);
-    let h = clamped_style_height(&l, style, spec, scale);
-    if spec.max_lines == 0 {
-        h + 2.0 * placeholder_vgap(spec, scale)
-    } else {
-        h
-    }
 }
 
 fn clamped_style_height(l: &Layout<Ink>, style: crate::TextStyle, spec: &TextSpec, scale: f32) -> f32 {

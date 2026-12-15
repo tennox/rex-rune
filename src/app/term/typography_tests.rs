@@ -132,13 +132,116 @@ fn the_font_style_is_the_face_of_ordinary_text_and_bold_and_italic_can_be_left_u
             );
             for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
                 let actual = face(&m, bold, italic);
+                // A saved Bold style is ordinary text at 700; its bold is 300 heavier, or
+                // as heavy as weights go.
+                let ordinary = if style.bold() { 700. } else { 400. };
+                let heavier = if style.bold() { 900. } else { 700. };
                 assert_eq!(
-                    actual.weight == 700.,
-                    style.bold() || bold && drawing.bold()
+                    actual.weight,
+                    if bold && drawing.bold() {
+                        heavier
+                    } else {
+                        ordinary
+                    }
                 );
                 assert_eq!(actual.italic, style.italic() || italic && drawing.italic());
             }
         }
+    }
+}
+
+#[test]
+fn ordinary_and_bold_text_are_drawn_in_the_chosen_weights() {
+    // A weight of its own for ordinary text, slanted or not.
+    let medium = metrics_in(15., &font(|f| f.set_weight(500)), &[400, 500, 700, 800]);
+    assert_eq!((medium.style.weight, medium.style.italic), (500., false));
+    let slanted = metrics_for(
+        15.,
+        &font(|f| {
+            f.set_weight(300);
+            f.set_italic(true);
+        }),
+    );
+    assert_eq!((slanted.style.weight, slanted.style.italic), (300., true));
+
+    // Automatic bold is 300 heavier, at the nearest heavier weight the family has.
+    assert_eq!(medium.bold_weight, 800.);
+    assert_eq!(face(&medium, true, false).weight, 800.);
+    assert_eq!(face(&medium, false, false).weight, 500.);
+    let two = metrics_in(15., &font(|f| f.set_weight(500)), &[400, 700]);
+    assert_eq!(two.bold_weight, 700.);
+    // A family with one weight, or one whose weights aren't known: the request itself.
+    for weights in [&[400][..], &[]] {
+        assert_eq!(
+            metrics_in(15., &Typography::default(), weights).bold_weight,
+            700.
+        );
+    }
+    // A chosen bold weight is used as given, lighter than Automatic's or heavier.
+    let chosen = metrics_in(
+        15.,
+        &font(|f| f.set_bold_weight(Some(600))),
+        &[400, 600, 700],
+    );
+    assert_eq!(face(&chosen, true, true).weight, 600.);
+    assert!(face(&chosen, true, true).italic);
+    // Bold that isn't drawn stays in the ordinary weight whatever is chosen.
+    let undrawn = metrics_for(
+        15.,
+        &font(|f| {
+            f.set_bold_weight(Some(900));
+            f.bold_italic = BoldItalic::ItalicOnly;
+        }),
+    );
+    assert_eq!(face(&undrawn, true, false).weight, 400.);
+}
+
+#[test]
+fn the_fit_cache_measures_a_bold_character_again_in_another_bold_weight() {
+    // Variable Inter: its M is wider at 900 than at 400, and the cell is its M at 400.
+    let _fonts = rune::text::with_fonts(rune_theme_opencode::FONTS, ("Inter", "Inter"));
+    let same = metrics_in(15., &font(|f| f.set_bold_weight(Some(400))), &[]);
+    let heavy = Metrics {
+        bold_weight: 900.,
+        ..same
+    };
+    // Bold weight is all that differs. A cache keyed without it would answer the second
+    // question with the first one's answer.
+    assert!(fits_cell('M', true, false, &same), "M at 400 is the cell");
+    assert!(!fits_cell('M', true, false, &heavy), "M at 900 is wider");
+    assert!(fits_cell('M', true, false, &same));
+    // Text that isn't bold is the same question whatever the bold weight.
+    assert!(fits_cell('M', false, false, &heavy));
+}
+
+#[test]
+fn a_bold_run_carries_the_bold_weight_in_its_row() {
+    let run = |bold: bool| RunStyle {
+        fg: 0xffffff,
+        bold,
+        italic: false,
+        faint: false,
+        underline: Underline::None,
+        underline_color: None,
+        overline: false,
+        strike: false,
+    };
+    for (font, weight) in [
+        (Typography::default(), 700.),
+        (font(|f| f.set_bold_weight(Some(500))), 500.),
+        (font(|f| f.set_weight(500)), 800.),
+    ] {
+        let m = metrics_in(15., &font, &[400, 500, 700, 800]);
+        let mut segment = Segment::new(0, false, m.bold_weight);
+        segment.push("ab", run(false));
+        segment.push("cd", run(true));
+        segment.close_span();
+        let weights: Vec<Option<f32>> = segment.spans.iter().map(|span| span.weight).collect();
+        assert_eq!(
+            weights,
+            [None, Some(weight)],
+            "the bold span alone, in the bold weight"
+        );
     }
 }
 
@@ -415,6 +518,138 @@ fn blank_cell() -> Cell {
         underline_color: None,
         style: Default::default(),
         link: None,
+    }
+}
+
+// Plex has the check mark. Symbols Nerd Font supplies the two-cell trigram
+// and Inter the one-cell star, so this needs no system CJK font.
+fn fallback_row(
+    cells: &[Cell],
+    spacing: i16,
+    unit: SpacingUnit,
+    scale: f32,
+) -> rune::Runtime<Rows> {
+    let fonts = crate::app::fonts::load("IBM Plex Mono", &["Inter".into()]);
+    let _fonts = rune::text::with_fonts(fonts.files, fonts.families);
+    let mut metrics = metrics_for(
+        15.,
+        &font(|f| {
+            f.spacing = spacing;
+            f.spacing_unit = unit;
+        }),
+    );
+    metrics.px = scale;
+    let mut rt = rune::Runtime::with_text(
+        Rows {
+            rows: vec![cells.to_vec()],
+            metrics,
+        },
+        rows_view,
+        (200., 50.),
+        Env::new(true, scale),
+        rune::text::TextSystem::new(fonts.files, fonts.families),
+    );
+    rt.frame(1. / 60.);
+    rt
+}
+
+#[test]
+fn fallback_glyphs_stay_centred_in_their_columns_with_spacing() {
+    let glyphs = [('M', 1), ('☰', 2), ('M', 1), ('✓', 1), ('★', 1), ('M', 1)];
+    let mut cells = vec![blank_cell()];
+    let centres = glyphs.map(|(ch, width)| {
+        let col = cells.len();
+        cells.push(Cell {
+            text: ch.to_string(),
+            ..blank_cell()
+        });
+        if width == 2 {
+            cells.push(Cell {
+                spacer_tail: true,
+                ..blank_cell()
+            });
+        }
+        col as f32 + width as f32 / 2.
+    });
+
+    // Measure from the centre of each glyph's columns to cancel its own side bearing.
+    let scale = 3.;
+    let offsets = |spacing, unit| {
+        let rt = fallback_row(&cells, spacing, unit, scale);
+        let metrics = rt.state.metrics;
+        let mut drawn = rt
+            .instances
+            .iter()
+            .filter(|q| q.params[1] == rune::render::KIND_GLYPH);
+        let xs =
+            centres.map(|centre| drawn.next().unwrap().rect[0] - centre * metrics.cell.0 * scale);
+        assert!(drawn.next().is_none());
+        xs
+    };
+    let plain = offsets(0, SpacingUnit::Px);
+    for (spacing, unit) in [
+        (2, SpacingUnit::Px),
+        (-1, SpacingUnit::Px),
+        (20, SpacingUnit::Percent),
+        (-15, SpacingUnit::Percent),
+    ] {
+        for (((ch, _), x), expected) in glyphs.into_iter().zip(offsets(spacing, unit)).zip(plain) {
+            assert!(
+                (x - expected).abs() <= 1.,
+                "{ch} at {spacing}{} shifted by {} device pixels",
+                unit.suffix(),
+                x - expected
+            );
+        }
+    }
+}
+
+#[test]
+fn spaced_strikes_meet_at_the_edges_of_wide_and_narrow_cells() {
+    let mut cells = vec![blank_cell(); 10];
+    for (col, ch) in [
+        (1, 'a'),
+        (2, '☰'),
+        (4, 'b'),
+        (5, '★'),
+        (6, '✓'),
+        (7, 'é'),
+        (8, 'c'),
+    ] {
+        cells[col].text = ch.to_string();
+        cells[col].style.strikethrough = true;
+    }
+    cells[3].spacer_tail = true;
+    for (spacing, unit) in [
+        (2, SpacingUnit::Px),
+        (-1, SpacingUnit::Px),
+        (20, SpacingUnit::Percent),
+        (-15, SpacingUnit::Percent),
+    ] {
+        for scale in [3., 1.] {
+            let rt = fallback_row(&cells, spacing, unit, scale);
+            let strikes: Vec<_> = rt
+                .instances
+                .iter()
+                .filter(|q| q.params[1] == rune::render::KIND_RECT)
+                .map(|q| q.rect)
+                .collect();
+            assert_eq!(strikes.len(), 7, "{strikes:?}");
+            for pair in strikes.windows(2) {
+                let [x, y, w, h] = pair[0];
+                let [next, top, _, height] = pair[1];
+                assert_eq!(
+                    [y, h],
+                    [top, height],
+                    "{spacing} {unit:?} at {scale}×: {strikes:?}"
+                );
+                // Rune snaps origins to 1/64 device pixel but keeps fractional advances.
+                assert!(
+                    (x + w - next).abs() < 1. / 64.,
+                    "{spacing} {unit:?} at {scale}×: {strikes:?}"
+                );
+            }
+        }
     }
 }
 

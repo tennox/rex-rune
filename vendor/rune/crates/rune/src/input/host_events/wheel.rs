@@ -1,11 +1,36 @@
 use super::*;
 
+mod notch;
+#[cfg(test)]
+use notch::BROWSER_ZOOMS;
+#[allow(unused_imports)]
+pub(crate) use notch::{WebNotch, WebWheelMeta, decode_web_wheel_meta, web_pixel_delta_notch};
+
+/// Whether wheel modifiers qualify for synthetic `pinch_wheel` magnification (`Ctrl` without
+/// `Alt`/`Option`). Preserves `Ctrl+Option+wheel` chords as ordinary wheel scroll/pan while
+/// leaving plain `Ctrl+wheel` and native trackpad `PinchGesture` events unaffected.
+#[inline]
+fn is_pinch_wheel_mods(mods: crate::Mods) -> bool {
+    mods.ctrl && !mods.alt
+}
+
+/// Whether native host wheel deltas should attempt synthetic `Ctrl+wheel` `pinch_wheel`
+/// magnification before scrolling. On macOS, trackpad pinches arrive as native `PinchGesture`
+/// events, while `Control+scroll` / `Control+Option+scroll` belong to Accessibility Zoom,
+/// global hotkeys, or ordinary scrolling.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(crate) const fn delta_pinch_enabled(is_macos: bool) -> bool {
+    !is_macos
+}
+
 /// Translates a host-neutral wheel input (window points) into runtime pinch-wheel, `WheelEvent`,
 /// or pointer-less phase begin/end notifications, scaled into view points.
 pub(crate) fn wheel_core(rt: &mut RuntimeCore, input: WheelInput) -> WheelOutcome {
     match rt.pointer() {
-        // Off macOS a trackpad pinch is a Ctrl + wheel.
-        Some((x, y)) if input.pinch && input.mods.ctrl && rt.pinch_wheel(x, y, input.dy, input.ticks) => WheelOutcome::Pinched,
+        // Off macOS a trackpad pinch is a Ctrl + wheel; exclude Alt/Option so Ctrl+Option+wheel
+        // stays an ordinary scroll/pan.
+        Some((x, y)) if input.pinch && is_pinch_wheel_mods(input.mods) && rt.pinch_wheel(x, y, input.dy, input.ticks) => WheelOutcome::Pinched,
         Some((x, y)) => {
             let zoom = rt.zoom();
             rt.wheel_event(
@@ -144,7 +169,7 @@ pub(crate) fn web_mouse_wheel_input(
     web_mouse_wheel_input_with_cancel(delta, phase, false, scale, mods, is_mac, points)
 }
 
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn web_mouse_wheel_input_with_cancel(
     delta: MouseScrollDelta,
     phase: crate::GesturePhase,
@@ -154,8 +179,23 @@ pub(crate) fn web_mouse_wheel_input_with_cancel(
     is_mac: bool,
     points: f32,
 ) -> WheelInput {
+    web_mouse_wheel_input_with_meta(delta, phase, cancelled, scale, mods, is_mac, points, None)
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn web_mouse_wheel_input_with_meta(
+    delta: MouseScrollDelta,
+    phase: crate::GesturePhase,
+    cancelled: bool,
+    scale: f32,
+    mods: crate::Mods,
+    is_mac: bool,
+    points: f32,
+    meta: Option<WebWheelMeta>,
+) -> WheelInput {
     let shift = !is_mac && mods.shift && !mods.ctrl;
-    wheel_input_from_delta(
+    let mut input = wheel_input_from_delta(
         delta,
         phase,
         cancelled,
@@ -170,7 +210,13 @@ pub(crate) fn web_mouse_wheel_input_with_cancel(
             is_win_or_linux: !is_mac,
             pinch: false,
         },
-    )
+    );
+    if let Some(notch) = web_pixel_delta_notch(delta, scale, is_mac, mods, meta) {
+        input.precise = false;
+        input.notch = true;
+        input.ticks = notch.ticks;
+    }
+    input
 }
 
 /// Whether a browser `gesturestart` (Safari/WebKit pinch or rotation) at view point `point`
@@ -187,9 +233,30 @@ pub(crate) fn web_gesture_start(
     point.or_else(|| rt.pointer()).is_some_and(|(x, y)| rt.has_magnify_or_rotate(x, y))
 }
 
-/// Translates a browser wheel delta in window points through [`wheel_core`], applying browser
-/// policies: Ctrl+wheel only pinches outside document mode (unclaimed Ctrl+wheel stays with
-/// browser zoom), and `fit_height` canvases leave vertical wheel to the page.
+/// Suppresses Safari's concurrent `Ctrl+wheel` pinch while a trackpad `GestureEvent` is active.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn web_wheel_suppressed_by_gesture(mods: crate::Mods, gesture_active: bool) -> bool {
+    gesture_active && is_pinch_wheel_mods(mods)
+}
+
+/// Forwards a Safari/WebKit `GestureEvent` (`Began` / `Moved` / `Ended`) at `point` (or `rt.pointer()`).
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn web_gesture(rt: &mut RuntimeCore, ev: crate::platform::web_math::pointer_telemetry::WebGestureEvent) -> bool {
+    let Some((x, y)) = ev.point.or_else(|| rt.pointer()) else { return false };
+    let moved = ev.phase == crate::GesturePhase::Moved;
+    let d = if ev.scale_delta.is_finite() { ev.scale_delta } else { 0.0 };
+    let r = if ev.rotation_deg.is_finite() { ev.rotation_deg } else { 0.0 };
+    let (send_m, send_r) = (!moved || d != 0.0, !moved || r != 0.0);
+    if send_m { rt.magnify_event(crate::MagnifyEvent::new(d).at(x, y).phase(ev.phase).cancelled(ev.cancelled)); }
+    if send_r { rt.rotate_event(crate::RotateEvent::new(r).at(x, y).phase(ev.phase).cancelled(ev.cancelled)); }
+    send_m || send_r
+}
+
+/// Translates a browser wheel delta in window points through [`RuntimeCore::web_wheel_event`]
+/// (or [`wheel_core`] for `fit_height`), applying browser policies: Ctrl+wheel only pinches
+/// outside document mode (unclaimed Ctrl+wheel stays with browser zoom), `fit_height` canvases
+/// leave vertical wheel to the page, and non-`fit_height` canvases report whether Rune claimed
+/// the gesture so `bridge.js` leaves unclaimed sideways swipes and overscroll to the browser.
 /// Returns `(redraw, sync_wheel_used)`.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn web_wheel(
@@ -198,20 +265,38 @@ pub(crate) fn web_wheel(
     document: bool,
     fit_height: bool,
 ) -> (bool, Option<bool>) {
-    let Some((x, y)) = rt.pointer() else { return (false, None) };
-    // A page's pinch is the browser's zoom; elsewhere unclaimed Ctrl+wheel stays with browser
-    // zoom instead of falling through to scroll.
-    if input.mods.ctrl {
+    let Some((x, y)) = rt.pointer() else {
+        return (false, (!fit_height).then_some(false));
+    };
+    // A page's pinch is the browser's zoom; elsewhere unclaimed Ctrl+wheel (without Alt/Option)
+    // stays with browser zoom instead of falling through to scroll.
+    if is_pinch_wheel_mods(input.mods) {
         let used = !document && rt.pinch_wheel(x, y, input.dy, input.ticks);
         return (used, Some(used));
     }
     // On a content-sized embedded canvas, vertical wheel belongs to the page unless a
     // horizontal strip is being scrolled.
-    if fit_height && input.dx.abs() <= input.dy.abs() {
-        return (false, None);
+    if fit_height {
+        if input.dx.abs() <= input.dy.abs() {
+            return (false, None);
+        }
+        let outcome = wheel_core(rt, WheelInput { pinch: false, ..input });
+        return (outcome != WheelOutcome::Ignored, None);
     }
-    let outcome = wheel_core(rt, WheelInput { pinch: false, ..input });
-    (outcome != WheelOutcome::Ignored, None)
+    let zoom = rt.zoom();
+    let (redraw, claimed) = rt.web_wheel_event(
+        crate::WheelEvent::new(input.dx / zoom, input.dy / zoom)
+            .at(x, y)
+            .mods(input.mods)
+            .phase(input.phase)
+            .cancelled(input.cancelled)
+            .precise(input.precise)
+            .notch(input.notch)
+            .ticks(input.ticks)
+            .unrouted_dy(input.unrouted_dy.map(|dy| dy / zoom))
+            .page(input.page),
+    );
+    (redraw, Some(claimed))
 }
 
 /// Returns whether a winit wheel delta comes from a discrete mouse-wheel notch on a platform
@@ -287,14 +372,15 @@ pub(crate) fn wheel_from_delta_with_cancel(
                 target_os = "windows",
                 all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
             )),
-            // On macOS too: Chromium hands a page Ctrl + wheel and a trackpad pinch alike, as a
-            // wheel with `ctrlKey`, so a zoom handler hears both (`MagnifyEvent::wheel` tells them
-            // apart); a real pinch still arrives as its own gesture.
-            pinch: true,
+            // Off macOS, trackpad pinches arrive as Ctrl + wheel; on macOS, real trackpad pinches
+            // arrive as native PinchGesture events while Control + scroll / Control + Option +
+            // scroll must scroll normally instead of being swallowed by an ancestor on_magnify.
+            pinch: delta_pinch_enabled(cfg!(target_os = "macos")),
         },
     );
     wheel_core(rt, input)
 }
+
 
 #[cfg(test)]
 pub(crate) fn windows_wheel_from_delta_with_count(
@@ -380,7 +466,7 @@ pub(crate) fn wheel_precise_step(
         return WheelOutcome::Ignored;
     }
     match rt.pointer() {
-        Some((x, y)) if mods.ctrl && !momentum && rt.pinch_wheel(x, y, dy, None) => WheelOutcome::Pinched,
+        Some((x, y)) if is_pinch_wheel_mods(mods) && !momentum && rt.pinch_wheel(x, y, dy, None) => WheelOutcome::Pinched,
         Some((x, y)) => {
             let zoom = rt.zoom();
             if !zoom.is_finite() || zoom <= 0.0 {
@@ -438,3 +524,10 @@ pub(crate) fn smart_magnify(rt: &mut RuntimeCore) -> bool {
     rt.smart_magnify(x, y);
     true
 }
+
+#[cfg(test)]
+#[path = "wheel_web_tests.rs"]
+mod web_tests;
+#[cfg(test)]
+#[path = "wheel_web_claim_tests.rs"]
+mod web_claim_tests;

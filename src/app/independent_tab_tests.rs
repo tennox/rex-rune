@@ -99,6 +99,19 @@ fn every_surface_shows_this_clients_tab_not_the_servers() {
     rt.frame(1. / 60.);
     assert!(selected(&rt, "sidebar-tab:0:s:single"));
     assert!(!selected(&rt, "sidebar-tab:0:s:split"));
+    rt.update(|s, _| s.set_tab_position(rex_rune::settings::TabPosition::ByState));
+    rt.frame(1. / 60.);
+    for row in rt.state.terminals_by_state(std::time::Instant::now()) {
+        assert_eq!(selected(&rt, &row.key()), row.tab.id == "single");
+        if row.focused {
+            assert_eq!(rt.state.active_tab_place().unwrap().0, row.key());
+        }
+    }
+    rt.update(|s, _| s.switch_or_find());
+    let index = rt.state.panel.as_ref().unwrap().selected;
+    assert!(
+        matches!(&rt.state.entries()[index].action, Intent::ActivityTab(t) if t.window.as_deref() == Some("single"))
+    );
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
@@ -214,8 +227,8 @@ fn next_tab_during_a_navigation_to_another_session_steps_that_session_or_nothing
 fn next_tab_during_a_navigation_to_another_host_sends_nothing_to_the_old_one() {
     let mut tx = rune::Tx::default();
     let mut ws = workspace_hosts(2);
-    for index in 0..2 {
-        ws.hosts[index].model = drifted("single", "single").0.hosts[0].model.clone();
+    for host in &mut ws.hosts[..2] {
+        host.model = drifted("single", "single").0.hosts[0].model.clone();
     }
     let old = capture_host(&mut ws, 0);
     let new = capture_host(&mut ws, 1);

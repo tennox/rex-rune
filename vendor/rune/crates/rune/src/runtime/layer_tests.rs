@@ -232,6 +232,7 @@ fn dissolve_samples_sequence_opacity_before_selecting_scopes() {
     }
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn dissolve_adds_direct_primitives_and_native_surfaces_then_clamps_before_opacity() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceDraw, SurfaceFit};
@@ -374,6 +375,7 @@ fn single_leaf_groups_keep_the_direct_path_and_springs_stay_live() {
     assert_eq!(rt.stats.commits, commits);
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn clipped_single_draw_fades_do_not_allocate_targets() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceFit};
@@ -443,6 +445,7 @@ fn opacity_motion_samples_group_alpha_until_the_terminal_frame() {
     assert_eq!(rt.stats.commits, commits);
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn isolated_layers_preserve_image_video_and_list_order() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceDraw, SurfaceFit};
@@ -500,6 +503,7 @@ fn fading_isolated_layer_reuses_target_and_invalidates_on_content_or_atlas_chang
     use crate::pixels::{ImageAtlas, Pixels};
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    renderer.attach_gpu(&gpu);
     let target = Offscreen::with_format(&gpu.device, 32, 16, OFFSCREEN_FORMAT_LINEAR);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let bounds = [4.0, 4.0, 24.0, 8.0];
@@ -553,13 +557,43 @@ fn fading_isolated_layer_reuses_target_and_invalidates_on_content_or_atlas_chang
     let out_blue = pixels(&gpu, &renderer, &target);
     near(&out_blue[(8 * 32 + 6) * 4..(8 * 32 + 7) * 4], rgba([0.0, 0.0, 0.8, 0.8]));
 
-    // Glyph atlas mutation invalidates target reuse even when instance bytes are unchanged.
+    // Unrelated glyph atlas upload must NOT invalidate a glyph-free fading layer.
     atlas.data.resize(crate::text::ATLAS_SIZE.pow(2) as usize, 0);
-    atlas.data[0] = 255;
+    atlas.data[0] = 128;
     atlas.dirty = Some((0, 1));
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &f_blue, (32, 16));
-    assert_eq!(renderer.layer_stats().extra_passes, 2, "glyph atlas upload invalidates both nested targets");
+    assert_eq!(renderer.layer_stats().extra_passes, 0, "glyph-free layer ignores glyph atlas uploads");
     drop(pixels(&gpu, &renderer, &target));
+
+    // Glyph-bearing nested pair reuses on outer opacity change, then invalidates on glyph atlas mutation.
+    let make_glyph_nested = |outer_a: f32| {
+        vec![
+            Instance::begin_layer(bounds, NO_CLIP, LayerSpec { opacity: outer_a, ..Default::default() }),
+            rect(bounds, [0.0, 0.0, 1.0, 1.0]),
+            Instance::begin_layer(inner, NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+            Instance {
+                rect: [10.0, 6.0, 1.0, 1.0],
+                fill: [1.0; 4],
+                clip: NO_CLIP,
+                params: [0.0, KIND_GLYPH, 0.0, 1.0],
+                ..Instance::zeroed()
+            },
+            Instance::end_layer(),
+            Instance::end_layer(),
+        ]
+    };
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &make_glyph_nested(0.5), (32, 16));
+    assert_eq!(renderer.layer_stats().extra_passes, 2, "cold glyph-bearing nested pair renders both layers");
+    drop(pixels(&gpu, &renderer, &target));
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &make_glyph_nested(0.8), (32, 16));
+    assert_eq!(renderer.layer_stats().extra_passes, 0, "glyph-bearing pair reuses on outer opacity change");
+    drop(pixels(&gpu, &renderer, &target));
+    atlas.data[0] = 255;
+    atlas.dirty = Some((0, 1));
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &make_glyph_nested(0.8), (32, 16));
+    assert_eq!(renderer.layer_stats().extra_passes, 2, "glyph atlas mutation invalidates both glyph-bearing targets");
+    let out_glyph = pixels(&gpu, &renderer, &target);
+    near(&out_glyph[(6 * 32 + 10) * 4..(6 * 32 + 11) * 4], rgba([0.4, 0.4, 0.8, 0.8]));
 
     // Image-bearing layer reuses across opacity changes, then invalidates on image update.
     let make_img_layer = |a: f32| {
@@ -615,7 +649,7 @@ fn pinned_layer_composite_matches_uber_shader_pixels() {
     for format in [OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR] {
         let mut renderer = Renderer::new(device, format);
         let target = Offscreen::with_format(device, 48, 32, format);
-        renderer.pinned_building = None;
+        renderer.pinned_building.cancel_and_join();
         renderer.pinned = Some(Vec::new());
         renderer.prepare(device, queue, &mut atlas, &instances, (48, 32));
         let reference = pixels(&gpu, &renderer, &target);

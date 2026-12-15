@@ -7,8 +7,11 @@ impl RuntimeCore {
         crate::tooling::perf_warn::warm();
         let mut scene = Scene::new();
         scene.set_pixel_scale(env.scale);
-        crate::recorder::headless_reset();
-        crate::video::headless_reset();
+        #[cfg(feature = "media")]
+        {
+            crate::recorder::headless_reset();
+            crate::video::headless_reset();
+        }
         let host = window_requests::HostState::new(viewport, &env);
         RuntimeCore {
             env,
@@ -41,6 +44,7 @@ impl RuntimeCore {
             ime_area: None,
             copy_request: None,
             shell_request: None,
+            quit_consent: None,
             wall_start: None,
             events: Vec::new(),
             stats: FrameStats::default(),
@@ -49,6 +53,19 @@ impl RuntimeCore {
             help_delay: 0.5,
             _core_end: CoreEnd,
         }
+    }
+
+    /// Initializes a fresh `RuntimeCore` directly at `dst` inside non-generic code so
+    /// `Runtime::<S>::boxed` never passes a ~58 KB `RuntimeCore` value through `S`-generic stack
+    /// frames.
+    ///
+    /// # Safety
+    /// `dst` must be valid for writes of `RuntimeCore`, properly aligned, and point to
+    /// uninitialized (or previously dropped) storage.
+    #[allow(unsafe_code)]
+    pub(super) unsafe fn init_at(dst: *mut Self, viewport: (f32, f32), env: Env, text: TextSystem) {
+        // SAFETY: caller guarantees `dst` is valid for writes and properly aligned for `RuntimeCore`.
+        unsafe { dst.write(Self::new(viewport, env, text)) };
     }
 
     pub(crate) fn configure_core(&mut self, core: crate::app::config::CoreConfig) {
@@ -63,6 +80,8 @@ impl RuntimeCore {
             respect_user_font_smoothing,
             emoji_family,
             script_fallbacks,
+            family_features,
+            lazy_pua_fonts,
             max_native_materials,
             wheel_glide,
             wheel_curve,
@@ -72,9 +91,11 @@ impl RuntimeCore {
             dev_stats,
             scene_setup,
             recover_panics,
+            capture_panic_location,
             strict_keys,
         } = core;
         self.commit.panic.set_enabled(recover_panics);
+        self.commit.panic.set_capture_location(capture_panic_location);
         self.commit.set_strict_keys(strict_keys);
         self.set_in_window_popup_menus(in_window_popup_menus);
         self.set_modifier_keys(modifier_keys);
@@ -89,6 +110,12 @@ impl RuntimeCore {
         }
         if !script_fallbacks.is_empty() {
             self.set_script_fallback_map(script_fallbacks);
+        }
+        if !family_features.is_empty() {
+            self.set_family_features_map(family_features);
+        }
+        for batch in lazy_pua_fonts {
+            crate::text::register_lazy_pua_fonts(batch);
         }
         self.set_max_native_materials(max_native_materials);
         self.set_wheel_glide(wheel_glide);

@@ -216,7 +216,12 @@ impl Client {
                     });
                     let content = copy.content();
                     let png = content.image().map_or(&[][..], ClipboardImage::png);
-                    let promise = crate::platform::web::platform::write_clipboard(content.text(), content.html().unwrap_or(""), png);
+                    let text = if !content.text().is_empty() {
+                        content.text()
+                    } else {
+                        content.url().unwrap_or("")
+                    };
+                    let promise = crate::platform::web::platform::write_clipboard(text, content.html().unwrap_or(""), png);
                     wasm_bindgen_futures::spawn_local(async move {
                         match wasm_bindgen_futures::JsFuture::from(promise).await {
                             Ok(_) => if let Some(r) = copy_reply { r.send(Ok(())); },
@@ -233,19 +238,26 @@ impl Client {
                 }
             }
         }
-        if let Some(target) = pending.paste { self.read_for(paste_purpose(rt, target)); }
-        for id in pending.reads { self.read_for(Purpose::Read(id)); }
-        for id in pending.format_lists {
-            if self.sender.send(Reply::Formats { id, formats: Vec::new() }).is_ok() { (self.wake)(); }
-        }
-        for (id, _mime) in pending.format_reads {
-            if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
-        }
-        for id in pending.primary_reads {
-            if self.sender.send(Reply::PrimaryText { id, text: None }).is_ok() { (self.wake)(); }
-        }
-        for (id, _mime) in pending.primary_format_reads {
-            if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
+        for paste in pending.pastes { self.read_for(paste_queued_purpose(rt, paste)); }
+        for req in pending.reads {
+            match req.kind {
+                ClipboardReadKind::Content => self.read_for(Purpose::Read(req.id)),
+                ClipboardReadKind::Formats => {
+                    if self.sender.send(Reply::Formats { id: req.id, formats: Vec::new() }).is_ok() {
+                        (self.wake)();
+                    }
+                }
+                ClipboardReadKind::PrimarySelection => {
+                    if self.sender.send(Reply::PrimaryText { id: req.id, text: None }).is_ok() {
+                        (self.wake)();
+                    }
+                }
+                ClipboardReadKind::Format { .. } | ClipboardReadKind::PrimarySelectionFormat { .. } => {
+                    if self.sender.send(Reply::FormatData { id: req.id, data: None }).is_ok() {
+                        (self.wake)();
+                    }
+                }
+            }
         }
     }
 }
@@ -281,6 +293,8 @@ fn web_png(value: Option<wasm_bindgen::JsValue>) -> Option<ClipboardImage> {
     ClipboardImage::from_png(bytes.to_vec())
 }
 
+#[cold]
+#[inline(never)]
 fn js_error_message(err: &wasm_bindgen::JsValue) -> String {
     js_sys::Reflect::get(err, &"message".into())
         .ok()

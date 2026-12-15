@@ -44,9 +44,11 @@ fn with_tooling_parses_rune_flags_and_keeps_extras() {
 
 #[test]
 fn explicit_parse_from_still_parses_flags() {
-    let args = Args::parse_from(vec_s(&["--size", "640x480", "--theme", "light", "--doc", "b.txt"]));
+    let (args, extra) = Args::try_parse_from(vec_s(&["--size", "640x480", "--theme", "light", "--doc", "b.txt"]))
+        .unwrap_or_else(|e| panic!("expected valid explicit args: {}", e.message()));
     assert_eq!(args.size, Some((640.0, 480.0)));
     assert_eq!(args.theme.as_deref(), Some("light"));
+    assert_eq!(extra, vec_s(&["--doc", "b.txt"]));
 }
 
 #[test]
@@ -62,19 +64,23 @@ fn settle_flag_requires_capture_target() {
         &["--strip", "strip.png", "--settle"][..],
         &["--frames", "4", "--settle"][..],
     ] {
-        let parsed = Args::parse_from(vec_s(argv));
+        let (parsed, _) = Args::try_parse_from(vec_s(argv))
+            .unwrap_or_else(|e| panic!("expected valid headless --settle for {argv:?}: {}", e.message()));
         assert!(parsed.settle && parsed.headless(), "expected valid headless --settle for {argv:?}");
     }
 
-    let default = Args::parse_from(vec_s(&["--snap", "out.png"]));
+    let (default, _) = Args::try_parse_from(vec_s(&["--snap", "out.png"]))
+        .unwrap_or_else(|e| panic!("--snap out.png: {}", e.message()));
     assert!(!default.settle);
 
     let expected = Err("--settle needs --snap, --tree, --video, --out, --strip or --frames");
     let alone = Args { settle: true, ..Args::defaults() };
     assert_eq!(alone.validate(), expected);
+    assert!(Args::try_parse_from(vec_s(&["--settle"])).is_err());
 
     let with_trace = Args { settle: true, trace: Some(PathBuf::from("t.jsonl")), ..Args::defaults() };
     assert_eq!(with_trace.validate(), expected);
+    assert!(Args::try_parse_from(vec_s(&["--settle", "--trace", "t.jsonl"])).is_err());
 
     let raw = vec_s(&["--snap", "out.png", "--settle"]);
     let (off, extra) = Args::parse_process_argv(raw.clone(), false);
@@ -140,7 +146,7 @@ fn experimental_flags_are_identified_in_metadata_and_help() {
     let experimental = [
         "--stage-only", "--seekable", "--video-fps", "--until-idle",
         "--max-duration", "--clip-out", "--json", "--list-stories",
-        "--inspect-socket",
+        "--inspect-socket", "--inspect-background",
     ];
     let all = flags_for(true);
     for name in experimental {
@@ -197,6 +203,7 @@ fn flags_and_parser_stay_synchronized() {
             "--script" => (vec![], Some("script.json")),
             "--frames" | "--every" | "--cols" | "--cpu-boot-threads" => (vec![], Some("4")),
             "--fps" => (vec![], Some("60")),
+            "--shutter" => (vec![], Some("8:180")),
             "--video-fps" => (vec!["--video", "out.mp4"], Some("60")),
             "--seekable" => (vec!["--video", "out.mp4"], None),
             "--until-idle" | "--max-duration" => (vec![], Some("0.5")),
@@ -204,6 +211,10 @@ fn flags_and_parser_stay_synchronized() {
             "--stage-only" => (vec!["--playground", "--video", "out.mp4"], None),
             "--out" => (vec![], Some("frames")),
             "--video" => (vec![], Some("out.mp4")),
+            "--codec" => (vec!["--video", "out.mp4"], Some("hevc")),
+            "--prores" => (vec!["--video", "out.mov"], Some("4444xq")),
+            "--crf" => (vec!["--video", "out.mp4"], Some("14")),
+            "--bitrate" => (vec!["--video", "out.mp4"], Some("20M")),
             "--duration" => (vec![], Some("auto")),
             "--keys" => (vec![], Some("top-right")),
             "--keys-theme" => (vec![], Some("light")),
@@ -216,6 +227,7 @@ fn flags_and_parser_stay_synchronized() {
             "--trace" => (vec![], Some("trace.jsonl")),
             "--window-script" => (vec![], Some(script_str.as_str())),
             "--inspect-socket" => (vec![], Some("inspect.sock")),
+            "--inspect-background" => (vec!["--inspect-socket", "inspect.sock"], None),
             "--window" => (vec![], Some("main")),
             "--cpu-boot" => (vec!["--snap", "out.png"], Some("cpu-boot")),
             _ => (vec![], None),
@@ -331,9 +343,9 @@ fn flags_feature_gating() {
 #[test]
 fn flags_empty_without_dev_tooling() {
     assert!(flags_for(false).is_empty());
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     assert_eq!(flags(), flags_for(true));
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     assert!(flags().is_empty());
 }
 
@@ -363,7 +375,8 @@ fn font_smoothing_flag_parses_all_modes_and_rejects_unknown() {
     ];
     for (raw, expected) in cases {
         assert_eq!(parse_font_smoothing(raw), Ok(expected), "parse {raw:?}");
-        let args = Args::parse_from(vec_s(&["--font-smoothing", raw]));
+        let (args, _) = Args::try_parse_from(vec_s(&["--font-smoothing", raw]))
+            .unwrap_or_else(|e| panic!("argv {raw:?}: {}", e.message()));
         assert_eq!(args.font_smoothing, Some(expected), "argv {raw:?}");
     }
     // Every FontSmoothing::ALL variant is reachable by its Debug name.
@@ -437,6 +450,9 @@ fn inspect_socket_flag_parsing_validation_and_gating() {
     ] {
         assert!(Args::try_parse_from(vec_s(bad)).is_err(), "expected validation error for {bad:?}");
     }
+    let desktop_err = Args::try_parse_from(vec_s(&["--inspect-socket", "/tmp/rune.sock", "--desktop", "bg.png"])).unwrap_err();
+    let msg = desktop_err.message();
+    assert!(msg.contains("--realtime --inspect-socket"), "unexpected desktop error: {msg}");
     assert!(RELAUNCH_DROPS.contains(&"--inspect-socket"));
 }
 
@@ -628,5 +644,260 @@ fn plan_flag_parsing_validation_and_gating() {
         &["--plan", "p.json", "--inspect-socket", "rune.sock"][..],
     ] {
         assert!(Args::try_parse_from(vec_s(bad)).is_err(), "expected {bad:?} to fail validation");
+    }
+}
+
+#[test]
+fn video_encoding_flags_parse_validate_and_gate() {
+    use super::record::{ProResProfile, VideoCodec};
+
+    let (parsed, extra) = Args::try_parse_from(vec_s(&[
+        "--video", "out.mp4", "--codec", "hevc", "--crf", "14",
+    ])).unwrap();
+    assert!(extra.is_empty());
+    assert_eq!(parsed.video_codec, Some(VideoCodec::Hevc));
+    assert_eq!(parsed.crf, Some(14));
+    assert_eq!(parsed.bitrate, None);
+    assert_eq!(parsed.prores, None);
+
+    let (with_rate, _) = Args::try_parse_from(vec_s(&[
+        "--video", "out.mp4", "--codec", "h264", "--bitrate", "20m",
+    ])).unwrap();
+    assert_eq!(with_rate.video_codec, Some(VideoCodec::H264));
+    assert_eq!(with_rate.bitrate.as_deref(), Some("20M"));
+
+    let (with_prores, _) = Args::try_parse_from(vec_s(&[
+        "--video", "out.mov", "--prores", "422hq",
+    ])).unwrap();
+    assert_eq!(with_prores.prores, Some(ProResProfile::Hq422));
+
+    // Release builds without tooling ignore the new flags.
+    let raw = vec_s(&["--video", "out.mp4", "--codec", "hevc", "--crf", "14"]);
+    let (off, extra_off) = Args::parse_process_argv(raw.clone(), false);
+    assert_eq!(off.video_codec, None);
+    assert_eq!(off.crf, None);
+    assert_eq!(extra_off, raw);
+
+    for bad in [
+        &["--codec", "hevc"][..],
+        &["--prores", "4444xq"][..],
+        &["--crf", "14"][..],
+        &["--bitrate", "20M"][..],
+        &["--video", "out.mp4", "--crf", "14", "--bitrate", "20M"][..],
+        &["--video", "out.mov", "--codec", "hevc", "--prores", "4444"][..],
+        &["--video", "out.mp4", "--codec", "invalid"][..],
+        &["--video", "out.mov", "--prores", "invalid"][..],
+        &["--video", "out.mp4", "--crf", "-1"][..],
+        &["--video", "out.mp4", "--bitrate", "10M;rm"][..],
+    ] {
+        assert!(Args::try_parse_from(vec_s(bad)).is_err(), "expected {bad:?} to fail");
+    }
+}
+
+#[test]
+fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
+    let erased = include_str!("../window/spec/erased.rs").replace("\r\n", "\n");
+    assert!(
+        erased.contains(
+            "#[cfg(not(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test)))]\n    fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }"
+        ),
+        "Erased<S>::take_overlays must stub out without tooling so ErasedOverlay is never instantiated"
+    );
+    assert!(
+        erased.matches("headless_overlay_standalone").count() == 1
+            && erased.contains("DesktopOverlay::try_new"),
+        "ErasedOverlay headless/desktop methods must remain present under tooling"
+    );
+    assert!(
+        erased.contains(
+            "fn without_tooling_error() -> crate::tooling::StartError {\n    crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into())\n}"
+        ),
+        "window/spec/erased.rs must keep without_tooling_error() returning StartError::Window(WITHOUT_TOOLING)"
+    );
+    let erased_overlay_pos = erased.find("impl ErasedWindow for ErasedOverlay").expect("ErasedOverlay impl");
+    let erased_overlay = &erased[erased_overlay_pos..];
+    assert!(
+        erased_overlay.matches("Err(without_tooling_error())").count() >= 3,
+        "ErasedOverlay::headless, into_headless, and desktop must return Err(without_tooling_error()) without tooling"
+    );
+
+    let host = include_str!("../window/host.rs").replace("\r\n", "\n");
+    for gated in [
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\npub(in crate::window) mod inspect;",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\npub(in crate::window) mod window_script;",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) trace: Option<crate::tooling::Trace>,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) window_script: Option<window_script::WindowScript>,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) inspect: crate::tooling::inspect_socket::HostInspectState,",
+    ] {
+        assert!(host.contains(gated), "missing release gate in window/host.rs: {gated}");
+    }
+
+    let startup = include_str!("../window/startup.rs").replace("\r\n", "\n");
+    assert!(
+        startup.contains(
+            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(super) inspect: Option<host::inspect::InspectBridge>,"
+        ),
+        "Windows::inspect must be gated out of non-tooling release builds"
+    );
+
+    let event_loop = include_str!("../window/event_loop.rs").replace("\r\n", "\n");
+    assert!(
+        event_loop.contains("if args.window_script.is_some() || args.trace.is_some()"),
+        "run_configured must reject --window-script and --trace when compiled without tooling"
+    );
+
+    let args = include_str!("args.rs").replace("\r\n", "\n");
+    assert!(
+        args.contains(
+            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n        if a.window_script.is_some()"
+        ),
+        "Args::try_parse_split must gate try_read_window_script out of non-tooling release builds"
+    );
+}
+
+#[test]
+fn default_features_keep_heavy_audio_and_woff2_codecs_opt_in() {
+    fn default_line<'a>(manifest: &'a str, name: &str) -> &'a str {
+        manifest
+            .lines()
+            .find(|line| line.trim_start().starts_with("default = ["))
+            .unwrap_or_else(|| panic!("{name} must define default features"))
+    }
+
+    let rune = include_str!("../../Cargo.toml").replace("\r\n", "\n");
+    let rune_default = default_line(&rune, "crates/rune/Cargo.toml");
+    for opt_in in ["audio-decode", "ogg-audio", "woff2"] {
+        assert!(
+            !rune_default.contains(&format!("\"{opt_in}\"")),
+            "crates/rune/Cargo.toml default must keep `{opt_in}` opt-in: {rune_default}"
+        );
+    }
+    assert!(rune.contains("media = [\"dep:rune-media\", \"rune-render/media\"]"));
+    assert!(rune.contains("audio-decode = [\"media\", \"rune-media?/audio-decode\"]"));
+    assert!(rune.contains("ogg-audio = [\"macos-media\", \"rune-media?/ogg-audio\"]"));
+    assert!(rune.contains("woff2 = [\"rune-text/woff2\"]"));
+
+    let media = include_str!("../../../rune-media/Cargo.toml").replace("\r\n", "\n");
+    let media_default = default_line(&media, "crates/rune-media/Cargo.toml");
+    for opt_in in ["audio-decode", "ogg-audio"] {
+        assert!(
+            !media_default.contains(&format!("\"{opt_in}\"")),
+            "crates/rune-media/Cargo.toml default must keep `{opt_in}` opt-in: {media_default}"
+        );
+    }
+
+    let text = include_str!("../../../rune-text/Cargo.toml").replace("\r\n", "\n");
+    let text_default = default_line(&text, "crates/rune-text/Cargo.toml");
+    assert!(
+        !text_default.contains("\"woff2\""),
+        "crates/rune-text/Cargo.toml default must keep `woff2` opt-in on native targets: {text_default}"
+    );
+    assert!(text.contains("woff2 = [\"dep:brotli-decompressor\"]"));
+    assert!(
+        text.contains("brotli-decompressor = { workspace = true, optional = true }"),
+        "crates/rune-text/Cargo.toml must keep brotli-decompressor optional on non-browser targets"
+    );
+}
+
+#[test]
+fn set_extra_args_populates_slot_and_first_call_wins() {
+    use std::sync::OnceLock;
+
+    use super::app_args::{extra_args_in, set_extra_args_in};
+
+    let slot = OnceLock::new();
+    assert!(extra_args_in(&slot).is_empty());
+
+    let initial = vec_s(&["--server", "http://127.0.0.1:4096", "--theme", "dark", "--help"]);
+    set_extra_args_in(&slot, initial.clone());
+    assert_eq!(extra_args_in(&slot), initial.as_slice());
+
+    set_extra_args_in(&slot, vec_s(&["--ignored"]));
+    assert_eq!(extra_args_in(&slot), initial.as_slice());
+
+    let empty_slot = OnceLock::new();
+    set_extra_args_in(&empty_slot, Vec::new());
+    set_extra_args_in(&empty_slot, vec_s(&["--late"]));
+    assert!(extra_args_in(&empty_slot).is_empty());
+}
+
+#[test]
+fn set_extra_args_public_signature_and_scoped_guard() {
+    use super::app_args::ExtraArgsGuard;
+
+    // Compile-time checks against the public API without mutating process-wide EXTRA.
+    let _: fn(Vec<String>) = crate::tooling::set_extra_args;
+    let _: fn() -> &'static [String] = crate::tooling::extra_args;
+    let _: fn() -> &'static [String] = crate::extra_args;
+
+    {
+        let _outer = ExtraArgsGuard::push(vec_s(&["--server", "http://127.0.0.1:4096"]));
+        assert_eq!(crate::extra_args(), ["--server", "http://127.0.0.1:4096"].as_slice());
+        {
+            let _inner = ExtraArgsGuard::push(vec_s(&["--session", "abc"]));
+            assert_eq!(crate::extra_args(), ["--session", "abc"].as_slice());
+        }
+        assert_eq!(crate::extra_args(), ["--server", "http://127.0.0.1:4096"].as_slice());
+    }
+}
+
+#[test]
+fn native_cli_parsing_remains_invariant_with_tooling() {
+    use super::StartError;
+
+    let (parsed, extra) = Args::try_parse_from(vec_s(&[
+        "--size", "1024x768",
+        "--scale", "2",
+        "--theme", "dark",
+        "--snap", "out.png",
+        "--server", "http://127.0.0.1:4096",
+        "--custom-flag",
+    ]))
+    .expect("native CLI flags must continue to parse");
+    assert!(parsed.headless());
+    assert_eq!(parsed.size, Some((1024.0, 768.0)));
+    assert_eq!(parsed.scale, Some(2.0));
+    assert_eq!(parsed.theme.as_deref(), Some("dark"));
+    assert_eq!(parsed.snap, Some(PathBuf::from("out.png")));
+    assert_eq!(extra, vec_s(&["--server", "http://127.0.0.1:4096", "--custom-flag"]));
+
+    assert!(matches!(Args::try_parse_from(vec_s(&["--help"])), Err(StartError::Help)));
+    assert!(matches!(Args::try_parse_from(vec_s(&["-h"])), Err(StartError::Help)));
+    assert!(Args::try_parse_from(vec_s(&["--scale", "0"])).is_err());
+    assert!(Args::try_parse_from(vec_s(&["--snap"])).is_err());
+    assert!(!flags_for(true).is_empty());
+    assert!(HELP.contains("--snap"));
+}
+
+#[test]
+fn wasm32_without_tooling_strips_cli_flag_table_help_and_parser() {
+    let flags_src = include_str!("flags.rs").replace("\r\n", "\n");
+    for gated in [
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\nmacro_rules! define_flags",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\ndefine_flags! {",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\npub(super) fn help_text() -> String",
+        "#[cfg(all(target_arch = \"wasm32\", not(feature = \"tooling\")))]\n    {\n        &[]\n    }",
+    ] {
+        assert!(flags_src.contains(gated), "missing wasm32 CLI gate in tooling/flags.rs: {gated}");
+    }
+
+    let args_src = include_str!("args.rs").replace("\r\n", "\n");
+    for gated in [
+        "#[cfg(all(target_arch = \"wasm32\", not(feature = \"tooling\")))]\n        {\n            set_extra_args(argv);\n            Args::defaults()\n        }",
+        "#[cfg(all(target_arch = \"wasm32\", not(feature = \"tooling\")))]\n        {\n            Ok((Args::defaults(), argv))\n        }",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n    fn try_parse_split(",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\npub(super) static HELP:",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\npub(super) fn unwrap_parsed",
+    ] {
+        assert!(args_src.contains(gated), "missing wasm32 CLI gate in tooling/args.rs: {gated}");
+    }
+
+    let tooling_src = include_str!("../tooling.rs").replace("\r\n", "\n");
+    for gated in [
+        "pub use app_args::{extra_args, set_extra_args};",
+        "#[cfg(feature = \"tooling\")]\n        Err(StartError::Help) => eprintln!(\"{}\", *args::HELP),",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n            eprintln!(\"{}\", *args::HELP);",
+    ] {
+        assert!(tooling_src.contains(gated), "missing wasm32 CLI gate in tooling.rs: {gated}");
     }
 }

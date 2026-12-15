@@ -24,6 +24,7 @@ rex-rune --session work --font 'JetBrainsMono Nerd Font' --font-size 15
 | `--font <FAMILY>` | Override the saved terminal family for this launch. Fonts are resolved through the system's font list (fontconfig on Linux, Core Text on macOS, DirectWrite on Windows); an unavailable primary family uses the platform's monospaced font (SF Mono, else Menlo, on macOS; Cascadia Mono, else Consolas, on Windows) or else bundled IBM Plex Mono, and reports it on stderr. |
 | `--font-fallback <FAMILY>` | Override the saved fallback list for this launch. Repeat for an ordered list. System script/symbol fallbacks remain available. |
 | `--font-size <PT>` | Override the saved terminal size (8–48 pt; default 11 pt off macOS, 15 pt on macOS, about 15 logical px either way). |
+| `--background-opacity <0.0..=1.0>` | Override the saved background opacity for this launch on Linux (0.0 fully transparent, 1.0 opaque; values outside the range are clamped). Changing Background opacity in Settings ends the override. |
 | `--config <PATH>` | Use a separate workspace preferences file. |
 | `--window-size <WxH>` | Override the saved startup size (default: the last non-maximized size, else `1440x900`); tiling compositors may override it. |
 | `--check-update` | Verify the latest signed release manifest, print channel-specific upgrade guidance, and exit without starting the UI. |
@@ -58,7 +59,7 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   host and session per host, whether the sidebar is open and its width, and the
   last non-maximized window size in points (`window_size`, saved after resizing
   settles for one second);
-- tab position (`vertical_tabs`), pane density (`pane_density`: `"compact"` or
+- tab position (`vertical_tabs` and `tabs_by_state`), pane density (`pane_density`: `"compact"` or
   `"comfortable"`, the default), pane headers (`pane_header`: `"auto"`, the
   default, `"always"`, `"on_hover"` or `"hidden"`; an unknown value is Auto),
   horizontal pane padding (`pane_padding`: 0–32 pt, default 8 pt) and optional
@@ -79,11 +80,17 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   Ghostty theme's file name), whether you have picked a
   terminal theme yourself (`terminal_theme_chosen`) and whether this client has
   ever declared one (`terminal_theme_declared`);
-- interface zoom (`ui_scale`), the corner notices appear in (`notice_position`),
+- interface zoom (`ui_scale`), the background opacity
+  (`interface.background_opacity`, 0.0 to 1.0, omitted at the default 1.0, and
+  `interface.background_opacity_cells`, written as `true` only when on; see
+  below), the corner notices appear in (`notice_position`),
   and the prompt cool-down (`prompt_cancel_cooldown`, on by default and omitted
   when on). Set it to `false` or turn off **Prompt cool-down** in Settings →
   Interface → Prompts to skip the 10-second per-host wait after cancelling a
   script prompt;
+- whether this computer's Rex config also applies to sessions on other hosts
+  (`local_rex_config`, on by default and omitted when on; see
+  [Shortcuts](shortcuts.md#this-computers-rex-config-in-every-session));
 - the activity and notification choices (`notifications`), the Activity popup's
   last view (`activity_view`: `"session"` or `"priority"`, the default, omitted
   when saved), the tabs muted on this client (`muted_tabs`), automatic update
@@ -107,17 +114,22 @@ these pages:
   connected, confirmed **Stop server…**, credential-free address copy and **Pair**
   beside an available Tailscale HTTPS address; [scope and
   evidence](parity-2026-11/M3.3-server-settings.md).
-- **Interface**: chrome theme, zoom, toolbar visibility, pane density, pane
-  headers, active-pane outline, header fading, sidebar, tab position, tab icon
+- **Interface**: chrome theme, zoom, rounded window corners, background
+  opacity, toolbar visibility, pane density, pane headers, active-pane outline, header fading, sidebar, tab position, tab icon
   count, tab fill, close confirmation, download folder and notice corner.
 - **Terminal**: font picker, style, size, Advanced font settings and ordered
   fallbacks, pane padding, theme, cursor, selection, sequence hints, each host's
   default shell and generated titles.
 - **Shortcuts**, **Integrations** (Rex's skill and hooks for coding agents on this
   machine), **Notifications** (activity in tabs, desktop notifications, optional
-  sounds and which program changes notify), **Remote Hosts** (client label,
-  SSH agent picker on Linux/macOS, and add, edit or remove saved hosts),
-  **Updates** and **About**.
+  sounds and which program changes notify), **Remote Hosts** (saved hosts,
+  shared host list, SSH agent picker on Linux/macOS and client label),
+  **Updates**, **About** and **Experimental** (multi-server workspaces).
+
+Search Settings lists matching pages and individual controls. Select a control
+to scroll to it. A picker or confirmation leaves the page visible underneath.
+Escape returns to Settings without accepting the change. In **Remote Hosts**,
+**Add host…** is beside the Hosts heading, above the first saved host.
 
 A host's name, endpoint and default shell can also be edited from its sidebar
 header's right-click menu, from Edit host… in Commands, or from an offline
@@ -125,11 +137,12 @@ session's menu. Removing a host only stops this client connecting to it; its
 sessions keep running on the server. A changed endpoint connects to that server as
 a new host. How hosts are added is described in [Hosts and connections](hosts.md).
 
-**About** shows the app icon, version and how it was installed, the build commit
-and date, and for the active host, when connected, its Rex server's version, the
-negotiated API revision and the range of revisions the server supports. The
-server's version comes from one read-only `server.version` request on each
-connection (its status arrives with the session list); nothing is attached,
+**About** shows the app icon, version, installation method, build commit and date,
+and the selectable settings file path. For a connected host it also shows the
+Rex server's version, the negotiated API revision and the range of revisions
+the server supports. The server's version comes from one read-only
+`server.version` request on each connection (its status arrives with the
+session list). Nothing is attached,
 created or changed, and a server that doesn't answer is shown as not reported
 rather than guessed. **Copy version info** copies the client version, commit,
 build date, build channel (`official`, `nix` or `source`), OS and architecture,
@@ -205,6 +218,19 @@ close actions returned by a server still require confirmation when offered. Clos
 permanent. Closing the app leaves server programs running. The default is
 omitted from the settings file, and unknown values fall back to **Always**.
 
+**Undo Close time limit**, in the same card (`interface.undo_close`), says how
+long Rex keeps a closed pane, tab or session, with its programs still running,
+for **Undo close** in Commands: **Off** (`"off"`), **30 seconds** (`"30s"`),
+**1 minute** (the default, left out of the settings file), **2 minutes** (`"2m"`)
+or **5 minutes** (`"5m"`). An unknown value reads as 1 minute. With **Off**,
+closed programs end right away and Undo close is unavailable unless Rex may
+still hold an earlier close. Choosing the time needs Rex Server API 33 or later
+(Rex 1.0.2-preview.1 or newer), which is sent `undoable_for_secs`; an API 20 to
+32 server holds a close for its own minute unless the limit is **Off**, when
+nothing asks it to hold the close. A close that skipped its question under **If
+a program is running** is held for 10 minutes whatever this limit, because Undo
+close is what makes skipping the question safe.
+
 **Toolbar visibility** in Interface settings (`interface.toolbar`) offers **Always
 show** (`"always"`, the default and fallback for unknown values), **Show on
 hover** (`"on_hover"`) and **Hidden** (`"hidden"`). The latter two give the
@@ -220,6 +246,44 @@ close a panel with Escape first. Your window manager's configured Move and Close
 keys still work with no titlebar visible. Bindings remain removable/rebindable.
 [M2.7 scope and checks](plans/m2.7-toolbar-visibility.md).
 
+**Hide toolbar buttons** in Interface → Toolbar removes the sidebar toggle,
+session selector, Commands, New tab and Settings buttons. Tabs, their scroll
+arrows, status chips, drag space and the window's own buttons stay available.
+The experimental workspace menu keeps its own button when available. Use
+Commands or your shortcuts to run the same actions. This applies whenever the
+toolbar is visible, including on hover and in the macOS title row. The switch
+is off by default and is saved locally as `interface.hide_toolbar_buttons: true`
+only when on.
+
+On Linux, **Settings → Interface → Appearance → Rounded window corners**
+uses a continuous 12 pt curve on all four corners of a floating window, so
+the window agrees with the rounded panes inside it. The corners stay square
+when the window is maximized, full screen or reported as tiled by the window
+manager, as sway reports its tiles. A tiling compositor that does not report
+tiling gets rounded tiles. The desktop has to show what is
+behind the corners: every Wayland compositor does. On X11 the corners are
+rounded only while a compositing manager runs (Rex asks again each time the
+window comes forward) and only with a graphics driver that offers a
+transparent X11 surface; otherwise the window stays square in its own colour.
+The switch is off by default and is not offered on macOS or Windows, which
+shape their own windows. Rex saves `interface.rounded_window_corners: true`
+locally only when you turn it on.
+
+On Linux, **Settings → Interface → Appearance → Background opacity** lets the
+desktop show through the window's background, as Ghostty's
+`background-opacity` does: 100% (opaque, the default) down to 0% in 5% steps,
+and any value from 0.0 to 1.0 in `interface.background_opacity`. The toolbar's
+empty space, the sidebar and each pane's background take it; text, the cursor,
+selections, buttons, popups, dialogs and floating layers stay opaque. Cells a
+program gives a background colour stay opaque too unless **Background opacity
+for coloured cells** is on (Ghostty's `background-opacity-cells`, saved as
+`interface.background_opacity_cells: true`); inverse video always stays opaque.
+It needs the same transparent window as rounded corners: on X11 without a
+compositing manager, or with a driver that offers no transparent surface, the
+background is drawn opaque and the saved value is kept. Nothing about it is
+sent to the server, and the terminal theme this client declares is unchanged.
+`--background-opacity` overrides the saved value for one launch.
+
 **Window buttons** on Linux follow the desktop's button layout; there is no setting
 in Rex. The toolbar ends in Close alone by default. Where the desktop's Settings
 portal answers GNOME's `org.gnome.desktop.wm.preferences` `button-layout` (GNOME
@@ -232,10 +296,11 @@ toolbar: with the toolbar hidden they are hidden too, and Close app stays in
 Commands. A double click on the toolbar's empty space maximizes or restores the
 window. [Decision, checks and limits](window-buttons.md).
 
-In Interface settings, **Pane density → Compact** removes outer borders, shadows,
-rounded corners, gaps and outer margins, and, unless Pane headers says otherwise,
-pane headers. One straight separator remains at each split boundary. Split
-placement and divider dragging stay available, and reconnect controls float over a
+In Interface settings, **Pane density → Compact** removes borders, shadows,
+rounded corners, gaps and outer margins from tiled panes and hides headers
+unless Pane headers says otherwise. Floating panes keep a rim and shadow.
+Drag a separator to resize a split or double-click it to request equal halves.
+Reconnect controls float over a
 pane that has no header. Pane actions remain on right-click or `Ctrl Shift Space`;
 per-pane activity words and progress bars sit in the header, so they show only
 where there is one, and tab activity remains. **Comfortable** is the default and
@@ -245,9 +310,9 @@ down while the toolbar is hidden or shown on hover, clear of the edge that revea
 it).
 
 **Active pane outline** in Interface offers Auto (the existing density-following
-default), On and Off. Auto outlines Comfortable cards, not Compact panes. On also
-outlines the focused Compact pane in a split; a single edge-to-edge pane has no
-outline. This changes only chrome, never terminal colours or opacity. Saved as
+default), On and Off. Auto outlines Comfortable cards and keeps an outline on
+floating panes in both densities. On also outlines the focused Compact pane
+in a split. A single edge-to-edge tiled pane has no outline. This changes only chrome, never terminal colours or opacity. Saved as
 `interface.highlight_active_pane`: absent/null for Auto, `true` for On, `false`
 for Off. Padding controls in Terminal edit one axis without changing the other;
 their first use pins vertical padding so subsequent horizontal edits are
@@ -260,8 +325,10 @@ evidence](parity-2026-11/M2.7-panes.md).
 Interface → Panes are both off by default. The first fades names and available
 buttons on panes without the keyboard; the second fades them on every pane while
 the native window is unfocused. They combine without extra dimming and apply only
-where a header is already visible. Hover restores the name and available icons;
-disabled icons keep their existing cue. Activity words, progress, exceptions, the
+where a header is already visible. Losing window focus always quiets the
+buttons and removes the focus outline. With fading off, the name and program
+icon keep their usual colours. Hover restores the name and available icons.
+Disabled icons keep their existing cue. Activity words, progress, exceptions, the
 Zoomed chip and terminal content are unchanged. Saved as
 `interface.fade_inactive_pane_headers` and
 `interface.fade_pane_headers_in_inactive_window`; no server request is sent by
@@ -288,30 +355,45 @@ where they were put until the pointer crosses into another pane. Saved as
 written only when on. See [pane fading and focus follows mouse decisions and
 limits](parity-2026-11/M2.7-pane-fade-focus.md).
 
-A pane's header shows its program's icon, then its name, a `Zoomed` chip while it
-fills its tab, its program's activity, and four buttons: Split right, Split down,
-Zoom (or Restore) and Close. The buttons act on that pane, focused or not.
-With **Always** (the default), Close asks first, naming the pane, tab and host.
-With **Never**, Close acts immediately. Zoom is dimmed on the only pane of a
-tab, and the header's Close is dimmed on the last pane of a session (one tab with
-one pane), as in Rex for macOS; the pane menu, Commands and the tab's menu still
-close it. **Pane headers** (`pane_header`) chooses where headers are: **Auto**
-(`"auto"`, the default) shows them on every pane in Comfortable density, a single
-pane included, and nowhere in Compact; **Always** (`"always"`) on every pane in
-either density, including a single pane, which then is a card; **On hover**
-(`"on_hover"`) floats a pane's header over its top edge while the pointer rests
-there, without moving or resizing the terminal; **Hidden** (`"hidden"`) never.
-Reveal pane headers in Commands (`client.pane_headers.toggle`) floats the header
-on every pane that has none until you run it again; it is not saved. The icon is
-that pane's own program, from the same mapping and cached metadata as its tab's,
-drawn before the name at 13 pt in a 15 pt slot with tabs' 8 pt gap; it follows
+A pane header shows its program icon, name and activity. Click **Zoomed** to
+restore the other panes. The focused pane shows Split right, Split down,
+Zoom or Restore, and Close. Hover another header to show its buttons without
+moving the name or terminal. Below 200 pt the header keeps Zoom and Close.
+Split actions remain in the pane menu. Zoom is dimmed when there is only one
+pane, as is Close in a dedicated header on the last pane of a session.
+The pane menu and Commands still offer Close. The usual **Ask before closing**
+preference applies.
+
+**Pane headers** (`pane_header`) has four choices.
+
+- **Auto** (`"auto"`, default) shows headers in Comfortable density and omits
+  them in Compact. A lone tiled pane in a connected workspace slot at least
+  480 pt wide shares the slot header. Its split buttons, activity, progress
+  and Retry remain available. **Close pane** ends the pane, while **Close slot**
+  leaves the server's panes running. Narrower slots keep the separate row.
+- **Always** (`"always"`) gives each pane a header in either density.
+- **On hover** (`"on_hover"`) floats a header over the top edge without
+  moving the grid. A tap near the top reaches the terminal first, then
+  reveals the headers. Tap a visible header's name to hide them. Dragging to
+  select text does not reveal a header.
+- **Hidden** (`"hidden"`) hides headers.
+
+**Reveal pane headers** in Commands (`client.pane_headers.toggle`) temporarily
+shows all the buttons and floats any missing headers. Run it again to undo it.
+On hover and Hidden also offer this in the pane menu. A narrow pane keeps
+Zoom and Close in place by moving Retry below the header while input is paused.
+During copy mode, the header also shows **Copy** when space allows. A narrow toolbar uses **Copy V**, **Copy L**
+and **Copy B** for character, line and block selections.
+
+The program icon uses the same mapping and cached metadata as the tab. It
+appears before the name at 13 pt in a 15 pt slot with an 8 pt gap. It follows
 Show tab icons (`interface.tab_icon_count`, where 0 hides it) and Use colour for
 tab icons, and fades with the name where header fading is on, coming back under
 the pointer. A header too narrow to hold it beside its name and the buttons, the
 activity word, the `Zoomed` chip and the reconnecting strip it draws keeps its name
 and buttons instead, so the glyph never pushes Close out of its pane or Retry over
-the buttons. It is chrome only: the header row stays 30 pt, so no terminal moves
-or resizes. See [checks and captures](parity-2026-11/pane-header-icon.md).
+the buttons. Header rows are 26 pt on workspace tiles and 28 pt on single-server
+and floating panes. Showing or hiding the icon leaves the grid unchanged. See [checks and captures](parity-2026-11/pane-header-icon.md).
 
 In Interface settings, **Tab position → Sidebar** lists each session's tabs under
 it in the sidebar, with their program icon, label and activity word, and takes the
@@ -323,6 +405,29 @@ attached, it reads their layouts with read-only `session.view` requests, one at 
 time, for expanded hosts while the sidebar shows tabs; it never attaches them or
 opens their terminals, and a failed read is retried after 1, 5 and then every 30
 seconds. **Top** keeps tabs in the toolbar.
+
+**Tab position → By state** opens the sidebar and groups tabs across connected
+machines. Each tab appears once, even with several panes. Look under **Needs you**
+for questions, errors or a bell you missed. **Idle**, **Running**, **Paused** and
+**Done** follow. The newest known state comes first in each group. Running shows
+three rows plus the current tab if it falls outside those three. **Show all** lasts
+for this window. A brief gap between jobs keeps a tab in Running for two seconds.
+Muting a tab or switching off Activity in tabs puts it in Idle without its report.
+
+The host filter applies to the list and to **Machines** below it. The current
+machine always stays visible. **Find a terminal** searches all connected machines,
+including hidden ones. It matches a tab's name, machine or displayed message,
+never the terminal's contents. The list fills in as the usual activity sweep
+reads layouts. A tab without a chosen name or cached title keeps its session
+name and tab number. When available, the focused pane's chosen label or the
+app reporting the visible activity comes first, as in **DB checks · Atlas tab 4**.
+Finding these names takes no extra requests.
+
+Closing the sidebar brings back the toolbar tabs and session search. Commands
+offers **List tabs by state** and **List tabs by session** to switch between the
+two sidebar layouts. By state saves `vertical_tabs: true` and `tabs_by_state: true`,
+so older clients show Sidebar. The second key is absent for Top and Sidebar.
+See [behavior and checks](parity-2026-11/terminals-by-state.md).
 
 **Number tabs** in Interface → Sidebar and tabs is off by default
 (`interface.tab_numbers`; the key is written only while it is `true`). When on,
@@ -345,7 +450,7 @@ absent and unknown values; other stored values are `"always"`, `"active_pane"` a
 `"active_tab"`. Only existing glyphs are tinted; labels, status and terminal
 output stay unchanged. Always tints every header's glyph; Active pane and Active
 tab tint it only while its pane has the keyboard. The inert active/inactive
-preview uses the same renderer. Shell-theme styling remains deferred. See [count
+preview uses the same renderer. Shell-theme styling is not built yet. See [count
 checks](parity-2026-11/M2.8-tab-icons.md) and [colour checks and
 limits](parity-2026-11/M2.8-tab-icon-colours.md).
 
@@ -460,7 +565,16 @@ declared theme's background.
 
 Headed cards include steady typography, cursor and selection previews. Cursor
 style chooses Block, Bar or Underline as the local default; explicit program
-requests win unless **Force style** is on. **Copy on selection** and **Primary
+requests win unless **Force style** is on. **Blink speed** is Off by default;
+Slow, Normal and Fast blink the cursor of the pane with the keyboard once every
+1.6, 1.2 or 0.8 seconds (half on, half off), and Custom adds a **Blink cycle**
+field of 400 to 10,000 ms. The cursor is drawn at once when you type, when it
+moves and when its row changes. A program that asks for a steady cursor
+(DECSCUSR 2, 4 or 6) keeps it unless **Force style** is on. Hollow cursors, copy
+mode's cursor and hidden cursors never blink, and nothing blinks in an unfocused
+or covered window or while the system asks for reduced motion. Rex saves `terminal.cursor_blink`
+(`slow`, `normal`, `fast` or `custom`) only when it is not Off, and
+`terminal.cursor_blink_ms` only when it is not 1200. **Copy on selection** and **Primary
 selection** work as described in [Terminal, search, selection and
 clipboard](terminal.md#selection-and-local-history); both default off. Selection
 foreground/background each offer Theme, Cell foreground and Cell background; equal
@@ -484,12 +598,21 @@ picker does not load every installed font. The catalog of installed families
 (fontconfig's on Linux, Core Text's on macOS) is read once per launch, on a thread
 of its own; without fontconfig on Linux the bundled families remain available.
 Monospaced excludes proportional and mixed-spacing families; installed dual-width
-CJK families count as fixed-pitch. **Font style** chooses the face of ordinary
-text. **Advanced font settings** has line height (−20% to +100%), character
-spacing (−3 to +12 points, or −30% to +100%), program bold/italic rendering, and an
-ordered fallback list with Add, Move up/down and Remove. The new subpage
-participates in Settings search and Back/Forward history. Family changes take
-effect when you reopen the client; they do not restart the server or its sessions.
+CJK families count as fixed-pitch. **Font weight** lists the weights the family
+terminals are drawn in has (every hundred where the platform does not list
+them). **Advanced font settings** has line height (−20% to +100%), character
+spacing (−3 to +12 points, or −30% to +100%), **Italic** for ordinary text,
+**Bold weight**, program bold/italic rendering, and an ordered fallback list with
+Add, Move up/down and Remove. Bold weight is Automatic or one of the family's
+weights: Automatic draws text a program marks bold 300 heavier than ordinary
+text, at the family's nearest heavier weight (the heavier of two equally near),
+and asks for the 300 more itself where the family has nothing heavier. Fallback
+fonts use the same weights where they have them. Switch between **pt**
+and **%** beside the spacing value. Tab switches between monospaced and all
+families while the picker is open. The subpage participates in Settings search
+and Back/Forward history. A family, fallback, size, weight, line height or
+spacing change is drawn at once in every terminal of the window, without
+reopening the client; another open window keeps its fonts until it is reopened.
 The initial family is `JetBrainsMono Nerd Font`. An unavailable family uses SF
 Mono, else Menlo, on macOS; Cascadia Mono, else Consolas, on Windows; and bundled
 IBM Plex Mono on Linux, keeping the saved choice for when it is installed. Missing glyphs come from the named fallbacks in order,
@@ -504,15 +627,22 @@ copied. Linux discovery of the automatic fallbacks includes fontconfig's fonts,
 including fonts installed through Nix. Fallback faces supply missing glyphs
 without changing the primary font's grid metrics; install a suitable CJK font,
 such as Noto Sans CJK, for Chinese, Japanese and Korean. `--font` and
-`--font-fallback` take precedence over saved family choices without replacing
-them, so remove those flags from launchers when you want Settings to control the
-family. Saved-versus-active help explains pending changes and launch overrides.
-Style and metric preferences apply live to the grid, previews, sprites, cursor,
-selection, find and mouse coordinates; only owned panes send new sizes, with no
-ownership claim or split-layout change. Defaults preserve the existing metrics and
-output. New values live under `terminal.font`; `font_family`, `font_size` and
-`font_fallbacks` stay top-level. See [M2.6 checks and
-limits](parity-2026-11/M2.6.md).
+`--font-fallback` take precedence over saved family choices at launch without
+replacing them, until a family is chosen or the fallback list is changed in
+Settings, which is then what the window draws; remove those flags from launchers
+when you want Settings to control the family from the start. Help under the card
+names a launch override and the stand-in for a family that isn't installed.
+Family, style and metric preferences apply live to the grid, previews, sprites,
+cursor, selection, find and mouse coordinates; only owned panes send new sizes,
+with no ownership claim or split-layout change. Defaults preserve the existing
+metrics and output. New values live under `terminal.font`; `font_family`,
+`font_size` and `font_fallbacks` stay top-level. `terminal.font.style` still holds
+`regular`, `italic`, `bold` or `bold_italic` and means what it did; a weight other
+than Regular (400) or Bold (700) is saved beside it as `terminal.font.weight`, and
+a chosen bold weight as `terminal.font.bold_weight`. Both keys are written only
+when set, and an older client reading the file keeps the style. See [M2.6 checks and
+limits](parity-2026-11/M2.6.md) and [font weights and live font
+changes](parity-2026-11/font-weights.md).
 
 A host's default shell (empty means the server user's login shell) is used for
 every new session, tab and split this client creates on that host. New tabs and
@@ -534,14 +664,17 @@ yet, so until it does, OMP's row changes Pi's skill: installing or removing it f
 one does the same for the other. Each agent's row shows its state as a chip
 (Installed, Update available, Not installed, Not found, Conflict or Unreadable)
 beside the actions that state allows, and a skill several agents share is noted
-once under the list. Every change is previewed with a dry run first, including
-every agent affected by that shared skill. "Let agents name sessions" is passed to
+once under the list. **Check again** refreshes the list. Every change is
+previewed with a dry run first, showing the operations, paths and agents
+affected by that shared skill. "Let agents name sessions" is passed to
 every setup explicitly.
 
 Settings → Notifications holds the activity-in-tabs switch, per-kind desktop
-notification switches, the mute rules and optional sounds. Its desktop-service
-section checks the platform's notification service on page open and offers **Send
-test notification**; see [notification quality](parity-2026-11/M3.4-notification-quality.md).
+notification switches, the mute rules and optional sounds. If the sound check
+fails, **Unavailable** appears and **Play** is disabled. The sounds switch stays
+usable. Reopen Notifications to check again. The desktop-service section checks
+the platform's notification service on page open and offers **Send test
+notification**. See [notification quality](parity-2026-11/M3.4-notification-quality.md).
 On macOS it reports the bundle and permission state in macOS's own words; see
 [the M11 record](parity-2026-11/M11-macos-notifications.md). Optional sounds are
 described in [sounds](parity-2026-11/M3.4-sounds.md).

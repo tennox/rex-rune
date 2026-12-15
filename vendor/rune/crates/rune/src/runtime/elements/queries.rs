@@ -33,6 +33,14 @@ pub enum ClickError {
         /// intersected with the viewport).
         visible_within: [f32; 4],
     },
+    /// More than one live element matched the selector (for example
+    /// [`Runtime::try_click_by_role`]).
+    Ambiguous {
+        /// Selector description passed to the click lookup.
+        selector: String,
+        /// Human-readable descriptions of every matching candidate.
+        candidates: Vec<String>,
+    },
 }
 
 impl std::fmt::Display for ClickError {
@@ -50,11 +58,33 @@ impl std::fmt::Display for ClickError {
                 rect[0], rect[1], rect[2], rect[3],
                 visible_within[0], visible_within[1], visible_within[2], visible_within[3],
             ),
+            Self::Ambiguous { selector, candidates } => write!(
+                f,
+                "cannot click {selector}: matched {} elements: [{}]",
+                candidates.len(),
+                candidates.join(", "),
+            ),
         }
     }
 }
 
 impl std::error::Error for ClickError {}
+
+/// `find_shown` rejections, formatted out of line: only a failed lookup pays for them.
+#[cold]
+#[inline(never)]
+fn no_element_err(key: &str) -> String {
+    format!("no element with key {key:?}")
+}
+
+#[cold]
+#[inline(never)]
+fn not_shown_err(key: &str, r: [f32; 4], within: [f32; 4]) -> String {
+    format!(
+        "the element with key {key:?} is not shown: its box [{}, {}, {}, {}] (x, y, width, height) lies outside what is drawn of the window [{}, {}, {}, {}]; scroll it into view first, or aim at a point with \"x\" and \"y\"",
+        r[0], r[1], r[2], r[3], within[0], within[1], (within[2] - within[0]).max(0.0), (within[3] - within[1]).max(0.0),
+    )
+}
 
 impl RuntimeCore {
     /// Index of the first live (non-exiting, mounted) node matching `key` within optional ancestor
@@ -87,7 +117,7 @@ impl RuntimeCore {
     /// reads them.
     pub fn find(&self, key: &str) -> Option<(f32, f32)> {
         let Some(i) = self.live_named(None, key) else { return self.find_link(key).or_else(|| self.find_highlight(key)) };
-        let r = self.paint.drawn.get(i).copied()?;
+        let r = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied()?);
         Some((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5))
     }
     /// Where a script event aimed at `key` lands, in points: the centre of the part of the element
@@ -99,14 +129,14 @@ impl RuntimeCore {
     /// rotated subtree, keep [`Runtime::find`]'s point.
     pub(crate) fn find_shown(&self, key: &str) -> Result<(f32, f32), String> {
         let Some(i) = self.live_named(None, key) else {
-            return self.find_link(key).or_else(|| self.find_highlight(key)).ok_or_else(|| format!("no element with key {key:?}"));
+            return self.find_link(key).or_else(|| self.find_highlight(key)).ok_or_else(|| no_element_err(key));
         };
-        let Some(r) = self.paint.drawn.get(i).copied() else { return Err(format!("no element with key {key:?}")) };
+        let Some(r) = self.paint.drawn.get(i).copied().map(|d| self.offset_xywh_for_presented(i, d)) else { return Err(no_element_err(key)) };
         if self.paint.inh_scratch.get(i).is_some_and(|h| h.turn != 0) {
             return Ok((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5));
         }
         let edges = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
-        let clip = self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / self.env.scale);
+        let clip = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| self.paint.inh_clip_of(h)).map(|v| v / self.env.scale), false);
         let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
         let shown = intersect(intersect(edges, clip), window);
         // An element with no width or height of its own (an anchor) is shown when its line is.
@@ -116,10 +146,7 @@ impl RuntimeCore {
             return Ok(((shown[0] + shown[2]) * 0.5, (shown[1] + shown[3]) * 0.5));
         }
         let within = intersect(clip, window);
-        Err(format!(
-            "the element with key {key:?} is not shown: its box [{}, {}, {}, {}] (x, y, width, height) lies outside what is drawn of the window [{}, {}, {}, {}]; scroll it into view first, or aim at a point with \"x\" and \"y\"",
-            r[0], r[1], r[2], r[3], within[0], within[1], (within[2] - within[0]).max(0.0), (within[3] - within[1]).max(0.0),
-        ))
+        Err(not_shown_err(key, r, within))
     }
 
     /// Visible click point in view points for [`Runtime::try_click`]: the centre of the part of
@@ -131,7 +158,7 @@ impl RuntimeCore {
             return Err(ClickError::NotFound { key: String::new() });
         }
         if let Some(i) = self.live_named(None, key) {
-            let Some(r) = self.paint.drawn.get(i).copied() else {
+            let Some(r) = self.paint.drawn.get(i).copied().map(|d| self.offset_xywh_for_presented(i, d)) else {
                 return Err(ClickError::NotFound { key: key.to_owned() });
             };
             return self.click_point_in_node(key, i, r);
@@ -150,12 +177,12 @@ impl RuntimeCore {
         Err(ClickError::NotFound { key: key.to_owned() })
     }
 
-    fn click_point_in_node(&self, key: &str, i: usize, r: [f32; 4]) -> Result<(f32, f32), ClickError> {
+    pub(super) fn click_point_in_node(&self, key: &str, i: usize, r: [f32; 4]) -> Result<(f32, f32), ClickError> {
         if !r.iter().all(|v| v.is_finite()) || r[2] <= 0.0 || r[3] <= 0.0 {
             return Err(ClickError::ZeroSize { key: key.to_owned(), rect: r });
         }
         let edges = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
-        let clip = self.screen_clip_of_parent(self.tree.nodes[i].parent()).map(|v| v / self.env.scale);
+        let clip = self.presented_clip_for(i, self.screen_clip_of_parent(self.tree.nodes[i].parent()).map(|v| v / self.env.scale), false);
         let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
         let within = intersect(clip, window);
         let shown = intersect(edges, within);
@@ -187,7 +214,7 @@ impl RuntimeCore {
     /// [`Self::presented`] and [`Self::presented_pose`] agree with [`Self::elements`] and paint).
     pub(super) fn presented_index(&self, selector: &str) -> Option<usize> {
         self.tree.nodes.iter().enumerate().position(|(i, n)| {
-            crate::flight::selects(selector, &n.path, n.key.as_deref())
+            n.named(selector)
                 && self.scene.presented(n.id).is_some()
                 && !self.subtree_unmounted(i)
         })
@@ -198,7 +225,7 @@ impl RuntimeCore {
     /// frame.
     pub fn presented(&self, key: &str) -> Option<([f32; 4], f32)> {
         let i = self.presented_index(key)?;
-        Some((*self.paint.drawn.get(i)?, self.paint.inh_scratch.get(i)?.opacity))
+        Some((self.offset_xywh_for_presented(i, *self.paint.drawn.get(i)?), self.paint.inh_scratch.get(i)?.opacity))
     }
 
     /// Authored key of the non-exiting presented focused element, or the focused inline link's
@@ -229,9 +256,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         if n.is_secure() { return None; }
         if let Some(inp) = n.input.as_deref() {
-            let laid = n.text_layout()?;
-            let [tx, ty] = self.input_text_point(i, x, y)?;
-            return Some(input_click::hit(&inp.edit, laid.view(), tx, ty, self.env.scale, inp.single_line).caret);
+            return self.input_hit_at(i, &inp.edit, x, y, inp.single_line).map(|h| h.caret);
         }
         self.text_index_at(i, x, y)
     }
@@ -348,9 +373,10 @@ impl RuntimeCore {
             .cold
             .caret_style
             .map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
+        let ins = self.tree.tables.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let tf = crate::runtime::selection::positioned::PositionedTransform::from_window_box(
-                n, pt, rect, z,
+                ins, pt, rect, z,
             );
             let c = pt.caret(byte.min(pt.len()))?;
             return Some([
@@ -363,7 +389,7 @@ impl RuntimeCore {
         let laid = n.text_layout()?;
         let flow = laid.view();
         let s = self.env.scale;
-        let [mut ox, oy] = links::origin(n, spec, flow, rect, s, z);
+        let [mut ox, oy] = links::origin(ins, spec, flow, rect, s, z);
         if let Some(inp) = n.input.as_deref()
             && inp.single_line
         {

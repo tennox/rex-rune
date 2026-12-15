@@ -180,10 +180,10 @@ fn compositor_buffer_writes_land_in_order_and_reuse_staging() {
         let second = crate::tooling::test_alloc::allocs() - allocs;
         encoder.copy_buffer_to_buffer(&uniforms, 0, &readback, 16, 16);
         let created = live_buffers(device) - buffers;
-        renderer.submit(queue, encoder);
+        let idx = renderer.submit(queue, encoder);
         let slice = readback.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None }).unwrap();
         let words: Vec<u32> = bytemuck::cast_slice(&slice.get_mapped_range().unwrap()).to_vec();
         readback.unmap();
         assert_eq!(words, [[frame; 4], [frame + 100; 4]].concat(), "frame {frame}: each write before the copy after it");
@@ -669,7 +669,8 @@ fn steady_overflow_image_atlas_uploads_zero_pages_per_frame() {
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
     let target = Offscreen::new(device, 8, 8);
 
-    let count = IMAGE_ATLAS_MAX_PAGES + 4;
+    let overflow = (IMAGE_ATLAS_MAX_PAGES / 2).clamp(1, 4);
+    let count = IMAGE_ATLAS_MAX_PAGES + overflow;
     let (w, h) = (900u32, 900u32);
     let imgs: Vec<Pixels> = (0..count)
         .map(|i| {
@@ -719,9 +720,10 @@ fn steady_overflow_image_atlas_uploads_zero_pages_per_frame() {
         );
     }
 
-    // Shrink to 10 visible images (6 from 0..16 + the 4 overflow images 16..20): overflow images
-    // relocate onto freed pages < 16 and GPU texture count drops from 20 to 10.
-    let kept: Vec<usize> = (0..6).chain(IMAGE_ATLAS_MAX_PAGES..count).collect();
+    // Shrink to IMAGE_ATLAS_MAX_PAGES visible images (head pages + all overflow images): overflow
+    // images relocate onto freed pages < IMAGE_ATLAS_MAX_PAGES.
+    let keep_head = IMAGE_ATLAS_MAX_PAGES - overflow;
+    let kept: Vec<usize> = (0..keep_head).chain(IMAGE_ATLAS_MAX_PAGES..count).collect();
     for _ in 0..2 {
         for &i in &kept {
             images.place(&imgs[i], [w as f32, h as f32]).unwrap();
@@ -828,7 +830,7 @@ fn gpu_upload_drops_cpu_page_buffers_and_survives_growth_device_loss_and_cpu_pai
     let out1 = draw(&mut renderer, &mut images, &mut atlas);
     assert_eq!(images.backing(), Backing::Gpu);
     assert_eq!(images.cpu_bytes(), 0, "GPU upload must release all CPU ImagePage::data buffers");
-    assert!(images.pages.iter().all(|p| p.data.is_empty() && p.data.capacity() == 0));
+    assert!(images.pages.iter().all(|p| p.data().is_empty() && p.data_capacity() == 0));
     near(&out1, 4, [220, 40, 30, 255], "initial left");
     near(&out1, 12, [30, 210, 60, 255], "initial right");
     near(&out1, 20, [40, 80, 230, 255], "initial mip");
@@ -963,18 +965,18 @@ fn prepare_matches_expected_ui_slice_and_offscreen_invalidates_baseline() {
     let clear = [0.0, 0.0, 0.0, 1.0];
     let ga = GlyphAtlas::default();
     let mut ui = vec![square(10.0, 10.0)];
-    assert!(matches!(damage.plan_with(renderer.last_instances(), &ui, SIZE, clear, 1, ga, true, false), Plan::All(_)));
+    assert!(matches!(damage.plan_with(renderer.last_instances(), &ui, SIZE, clear, 1, ga, [0.0; 2], true, false), Plan::All(_)));
     renderer.next_instances(1, None, &ui);
     renderer.prepare(device, queue, &mut atlas, &ui, SIZE);
     assert!(renderer.last_instances().is_some(), "matching prepare keeps UI baseline for Compositor::partial_frames");
     #[cfg(not(target_arch = "wasm32"))]
     assert!(renderer.held_instances(1, ui.len()).is_some());
     ui[0] = square(30.0, 10.0);
-    assert!(matches!(damage.plan_with(renderer.last_instances(), &ui, SIZE, clear, 1, ga, true, false), Plan::Part { .. }));
+    assert!(matches!(damage.plan_with(renderer.last_instances(), &ui, SIZE, clear, 1, ga, [0.0; 2], true, false), Plan::Part { .. }));
     // Second prepare without next_instances (or with a custom slice) invalidates the baseline.
     renderer.prepare(device, queue, &mut atlas, &ui, SIZE);
     assert!(renderer.last_instances().is_none());
-    assert_eq!(damage.can_patch_loop_with(renderer.last_instances(), &ui, &[0], SIZE, clear, 1, ga, false), Err("no previous frame"));
+    assert_eq!(damage.can_patch_loop_with(renderer.last_instances(), &ui, &[0], SIZE, clear, 1, ga, [0.0; 2], false), Err("no previous frame"));
     let other = vec![square(0.0, 0.0)];
     renderer.next_instances(2, None, &ui);
     renderer.prepare(device, queue, &mut atlas, &other, SIZE);

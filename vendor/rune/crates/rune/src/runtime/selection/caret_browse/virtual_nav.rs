@@ -88,10 +88,12 @@ impl RuntimeCore {
         shift: bool,
         goal_x: Option<f32>,
     ) -> Option<Target> {
-        let forward = matches!(mov, CaretMove::Down | CaretMove::Right | CaretMove::WordRight);
+        let forward = matches!(mov, CaretMove::Down | CaretMove::ParagraphDown | CaretMove::Right | CaretMove::WordRight);
         let landing = match mov {
             CaretMove::Down => Landing::TopAtX(goal_x.unwrap_or(0.0)),
             CaretMove::Up => Landing::BottomAtX(goal_x.unwrap_or(0.0)),
+            CaretMove::ParagraphDown => Landing::ParagraphForward,
+            CaretMove::ParagraphUp => Landing::ParagraphBackward,
             CaretMove::Right => Landing::Start,
             CaretMove::Left => Landing::End,
             CaretMove::WordRight => Landing::WordForward,
@@ -115,7 +117,7 @@ impl RuntimeCore {
             if v.range.contains(&next_row) {
                 return None;
             }
-            let row_key = v.keys.get(next_row)?.clone();
+            let row_key = v.keys.get(next_row)?.as_str().to_owned();
             return Some(Target {
                 scope: Scope::default(),
                 host_path: host_path.to_string(),
@@ -152,7 +154,7 @@ impl RuntimeCore {
                         host_path: host_path.to_string(),
                         list_path,
                         row_index: 0,
-                        row_key: v.keys[0].clone(),
+                        row_key: v.keys[0].as_str().to_owned(),
                         rel_path: None,
                         landing,
                         shift,
@@ -180,7 +182,7 @@ impl RuntimeCore {
                         host_path: host_path.to_string(),
                         list_path,
                         row_index: last,
-                        row_key: v.keys[last].clone(),
+                        row_key: v.keys[last].as_str().to_owned(),
                         rel_path: None,
                         landing,
                         shift,
@@ -216,7 +218,7 @@ impl RuntimeCore {
                 host_path: host_path.to_string(),
                 list_path: list_path.clone(),
                 row_index: 0,
-                row_key: v.keys[0].clone(),
+                row_key: v.keys[0].as_str().to_owned(),
                 rel_path: None,
                 landing: Landing::Start,
                 shift,
@@ -239,7 +241,7 @@ impl RuntimeCore {
                 host_path: host_path.to_string(),
                 list_path: list_path.clone(),
                 row_index: last,
-                row_key: v.keys[last].clone(),
+                row_key: v.keys[last].as_str().to_owned(),
                 rel_path: None,
                 landing: Landing::End,
                 shift,
@@ -311,7 +313,7 @@ impl RuntimeCore {
         if v.range.contains(&target_row) {
             return None;
         }
-        let row_key = v.keys.get(target_row)?.clone();
+        let row_key = v.keys.get(target_row)?.as_str().to_owned();
         Some(Target {
             scope: Scope::default(),
             host_path: self.tree.nodes[host].path.to_string(),
@@ -371,6 +373,10 @@ impl RuntimeCore {
                 (r, Landing::Start, 1)
             }
             CaretMove::Up => (cur_row.saturating_sub(1), Landing::End, -1),
+            CaretMove::ParagraphDown | CaretMove::ParagraphUp => {
+                let down = mov == CaretMove::ParagraphDown;
+                (cur_row, Landing::ParagraphStep { offset: focus_byte, down }, if down { 1 } else { -1 })
+            }
             CaretMove::Right | CaretMove::WordRight => {
                 let r = (cur_row + 1).min(v.keys.len().saturating_sub(1));
                 (r, if mov == CaretMove::WordRight { Landing::WordForward } else { Landing::Start }, 1)
@@ -391,14 +397,16 @@ impl RuntimeCore {
             CaretMove::LineEnd => (cur_row, Landing::End, 0),
             CaretMove::DocStart | CaretMove::DocEnd => unreachable!(),
         };
-        let row_key = v.keys.get(row_index)?.clone();
+        let row_key = v.keys.get(row_index)?.as_str().to_owned();
         Some(Target {
             scope: Scope::default(),
             host_path: host_path.to_string(),
             list_path,
             row_index,
             row_key,
-            rel_path: if row_index == cur_row && matches!(landing, Landing::ExactOffset { .. }) {
+            rel_path: if row_index == cur_row
+                && matches!(landing, Landing::ExactOffset { .. } | Landing::ParagraphStep { .. })
+            {
                 Some(rel_path)
             } else {
                 None
@@ -441,7 +449,7 @@ impl RuntimeCore {
 
     /// Checks an in-flight `PendingCaretMove` against the committed tree and executes its
     /// effects until it lands or returns to `Idle`. Never leaves idle wakeups behind.
-    pub(in crate::runtime) fn drive_pending_caret(&mut self, app: &mut dyn AppDriver) {
+    pub(in crate::runtime) fn drive_pending_caret_impl(&mut self, app: &mut dyn AppDriver) {
         for _ in 0..=pending::MAX_SEEK_HOPS + 1 {
             let Some(target) = self.edit.selectable.pending_move.target().cloned() else {
                 return;
@@ -495,7 +503,7 @@ impl RuntimeCore {
             } else {
                 idx.checked_sub(1)
             };
-            ni.and_then(|r| v.keys.get(r).map(|k| (r, k.clone())))
+            ni.and_then(|r| v.keys.get(r).map(|k| (r, k.as_str().to_owned())))
         } else {
             None
         };
@@ -514,7 +522,7 @@ impl RuntimeCore {
                 self.scroll_and_mount_virtual_row(app, &list_path, row_index, &row_key, page_y, down);
             }
             Effect::Land(target) => {
-                self.land_pending_caret(target);
+                self.land_pending_caret(app, target);
             }
         }
     }
@@ -532,11 +540,11 @@ impl RuntimeCore {
             self.commit.virtuals.get(list_path).map(|v| {
                 (
                     v.scroll_path.clone(),
-                    f64::from(v.top) + f64::from(v.pad_top) + v.prefix(row_index),
+                    v.top + f64::from(v.pad_top) + v.prefix(row_index),
                     f64::from(v.height(row_key)).max(1.0),
                     f64::from(v.viewport).max(1.0),
                     v.range.contains(&row_index),
-                    f64::from(v.top),
+                    v.top,
                 )
             })
         else {
@@ -546,6 +554,7 @@ impl RuntimeCore {
             return;
         };
         let id = self.tree.nodes[s_idx].id;
+        self.cancel_glide_reveal_for(id);
         let margin = f64::from(self.tree.nodes[s_idx].scroll_edges.margin);
         let stick = self.tree.nodes[s_idx].scroll.is_some_and(|s| s.stick_bottom);
         let actual_vp = f64::from(self.tree.nodes[s_idx].local.h).max(viewport);
@@ -604,7 +613,22 @@ impl RuntimeCore {
         }
     }
 
-    fn land_pending_caret(&mut self, target: Target) {
+    fn land_paragraph_edge(&self, node: usize, forward: bool) -> (usize, usize, parley::Affinity) {
+        let content = self.content_of(node);
+        let pills = self.tree.nodes[node].text_spec().map(pill_ranges).unwrap_or_default();
+        let byte = if forward {
+            if self.kbd.key_platform == crate::KeyPlatform::Mac {
+                snap_out_of_pill(&pills, super::steps::para_end(content, 0), true)
+            } else {
+                0
+            }
+        } else {
+            snap_out_of_pill(&pills, super::steps::para_start(content, content.len()), false)
+        };
+        (node, byte, parley::Affinity::Downstream)
+    }
+
+    fn land_pending_caret(&mut self, app: &mut dyn AppDriver, target: Target) {
         let Some(host) = self.pending_target_host(&target) else {
             return;
         };
@@ -638,11 +662,11 @@ impl RuntimeCore {
             Landing::Start => (first, 0, parley::Affinity::Downstream),
             Landing::End => (last, self.content_of(last).len(), parley::Affinity::Downstream),
             Landing::WordForward => {
-                let byte = if cfg!(any(target_os = "macos", target_os = "ios"))
+                let byte = if self.kbd.key_platform == crate::KeyPlatform::Mac
                     && let Some(spec) = self.tree.nodes[first].text()
                 {
                     let pills = pill_ranges(spec);
-                    crate::edit::next_word_in(spec.content_str(), 0, &pills)
+                    crate::edit::next_word_in_on(spec.content_str(), 0, &pills, self.kbd.key_platform)
                 } else {
                     0
                 };
@@ -654,6 +678,36 @@ impl RuntimeCore {
                     crate::edit::prev_word_in(spec.content_str(), spec.content_str().len(), &pills)
                 });
                 (last, byte, parley::Affinity::Downstream)
+            }
+            Landing::ParagraphForward => self.land_paragraph_edge(first, true),
+            Landing::ParagraphBackward => self.land_paragraph_edge(last, false),
+            Landing::ParagraphStep { offset, down } => {
+                let row_path = crate::runtime::flatten::node_path(&target.list_path, Some(&target.row_key), 0);
+                let matched = target.rel_path.as_deref().and_then(|rel| {
+                    let full = if rel.is_empty() { row_path.clone() } else { format!("{row_path}/{rel}") };
+                    row_texts.iter().copied().find(|&j| self.tree.nodes[j].path == full)
+                });
+                if let Some(chosen) = matched {
+                    let texts = self.caret_browsing_texts(host);
+                    if let Some(focus_pos) = texts.iter().position(|&j| j == chosen) {
+                        let content = self.content_of(chosen);
+                        let cur_byte = content.floor_char_boundary(offset.min(content.len()));
+                        match self.step_paragraph(host, &texts, focus_pos, cur_byte, down, target.shift) {
+                            super::StepOut::Mounted(dn, db, da) => (dn, db, da),
+                            super::StepOut::Seek(mut next) => {
+                                next.scope = target.scope;
+                                for eff in pending::step(&mut self.edit.selectable.pending_move, Event::Request(next)) {
+                                    self.run_pending_effect(app, eff);
+                                }
+                                return;
+                            }
+                        }
+                    } else {
+                        self.land_paragraph_edge(if down { first } else { last }, down)
+                    }
+                } else {
+                    self.land_paragraph_edge(if down { first } else { last }, down)
+                }
             }
             Landing::TopAtX(gx) => {
                 let chosen = nearest_band(true, gx);

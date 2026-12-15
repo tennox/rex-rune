@@ -180,6 +180,21 @@ impl VideoLayers {
         punch_ready: bool,
         fixed_alpha: bool,
     ) -> Frame {
+        let Some(hooks) = crate::runtime::hooks::video() else {
+            debug_assert!(
+                draws.is_empty() && self.entries.is_empty(),
+                "video draws or layers present without video hook registered"
+            );
+            let mut out = Frame::default();
+            self.finish_frame(
+                false,
+                premultiplied,
+                fixed_alpha,
+                handover.map(|_| crate::time::now()),
+                &mut out,
+            );
+            return out;
+        };
         let env = FrameEnv {
             handed: handover.map(|_| crate::time::now()),
             premultiplied,
@@ -191,8 +206,8 @@ impl VideoLayers {
             draws,
             instances,
             env,
-            crate::video::layer,
-            crate::video::unlayer,
+            hooks.video_layer,
+            hooks.video_unlayer,
             |entry, surface, at| show(handover, entry, surface, at),
             |entry| release(handover, entry),
             || {
@@ -303,7 +318,15 @@ impl VideoLayers {
                 Effect::Show { at } => match show_fn(entry, status.surface, at) {
                     Ok(()) => out.punched.push(key),
                     Err(e) => {
-                        eprintln!("rune: a clip's layer couldn't show, the window draws it: {e}");
+                        let msg = format!("a clip's layer couldn't show, the window draws it: {e}");
+                        eprintln!("rune: {msg}");
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                            rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                            None,
+                            &msg,
+                        );
                         entry.phase = Phase::Drawn;
                         layer_fn(&entry.video, None);
                     }
@@ -376,6 +399,14 @@ impl VideoLayers {
         self.opaque = Opaque::Idle;
     }
 
+    /// Whether any video clip currently requires or is actively transitioning onto a premultiplied
+    /// DirectComposition layer (used by `WinUnderAlpha` to avoid downgrading alpha underneath an
+    /// active video layer).
+    pub(in crate::window) fn wants_premultiplied(&self) -> bool {
+        self.pending_alpha == Some(true)
+            || self.entries.iter().any(|e| !matches!(e.phase, Phase::Drawn))
+    }
+
     /// Keeps the swap chain premultiplied (`hold`).
     pub(in crate::window) fn hold_premultiplied(&mut self, on: bool) {
         self.hold = on;
@@ -403,7 +434,9 @@ impl VideoLayers {
     /// match what was last presented: a clip is still moving onto its layer, a swap-chain alpha
     /// switch is queued, or a layered clip stopped running or showing and needs `unlayer`.
     pub(in crate::window) fn needs_frame(&self) -> bool {
-        self.needs_frame_with(crate::video::layer_showing)
+        self.needs_frame_with(|video, size| {
+            crate::runtime::hooks::video().is_some_and(|h| (h.video_layer_showing)(video, size))
+        })
     }
 
     fn needs_frame_with(&self, showing: impl Fn(&Arc<crate::video::Shared>, (u32, u32)) -> bool) -> bool {
@@ -532,7 +565,9 @@ fn retire_drawn_visual<V>(phase: Phase, kept: &mut Option<(V, u64)>, remove: imp
 }
 
 fn release(handover: Option<&Handover>, e: &Entry) {
-    crate::video::layer(&e.video, None);
+    if let Some(h) = crate::runtime::hooks::video() {
+        (h.video_layer)(&e.video, None);
+    }
     if let (Some(h), Some((v, _))) = (handover, &e.visual) {
         h.remove(v);
     }

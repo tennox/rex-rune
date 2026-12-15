@@ -2,7 +2,12 @@ use std::collections::HashMap;
 
 use super::super::plan::{Disposition, Layer, Planned};
 use super::*;
-use crate::render::{Blend, BlendMode, Gpu, Instance, Kind, NO_CLIP, Renderer, unpack_u64_f32};
+use std::sync::atomic::Ordering;
+
+use crate::render::{
+    Blend, BlendMode, Gpu, Instance, KIND_GLYPH, KIND_RECT, KIND_SHADOW, Kind, LayerSpec, NO_CLIP,
+    Renderer, pack_u64_f32, unpack_u64_f32,
+};
 
 fn dummy_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
     Layer {
@@ -17,19 +22,26 @@ fn dummy_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         opacity: 1.0,
         blend: Blend::SourceOver,
         blend_mode: BlendMode::Normal,
+        isolated: false,
         blur: 0.0,
+        blur_atlas: false,
         shader: None,
         mask: None,
         motion_blur: None,
         motion_blur_reach: [0.0; 2],
+        drop_shadow: None,
+        drop_shadow_reach: [0.0; 4],
+        scroll_fade_blur: None,
+        fade_stops: None,
         support: 0.0,
         cache: None,
         cached_hit: false,
         planned: Planned::Inline,
         turn: None,
-        free: false,
+        free: false, hw_bilinear: false,
         frame: [0.0; 4],
         hole: [0.0; 4],
+        inline_cutout: cutout::InlineCutout::None,
     }
 }
 
@@ -364,6 +376,7 @@ fn scope_is_tileable_allows_inline_scissor_and_rejects_isolated_or_effects() {
         Layer { shader: Some(0), ..dummy_layer(2, 6, Some(0)) },
         Layer { mask: Some(0), ..dummy_layer(2, 6, Some(0)) },
         Layer { motion_blur: Some(0), ..dummy_layer(2, 6, Some(0)) },
+        Layer { drop_shadow: Some(0), ..dummy_layer(2, 6, Some(0)) },
         Layer { hole: [50.0, 50.0, 10.0, 20.0], ..dummy_layer(2, 6, Some(0)) },
     ];
     for child in bad_children {
@@ -500,199 +513,204 @@ fn tiled_cache_signature_preserves_integer_scroll_and_changes_on_subpixel_phase(
 }
 
 #[test]
-fn gpu_tiled_el_cache_matches_uncached_across_seam_and_reuses_on_scroll() {
-    const W: u32 = 640;
-    const H: u32 = 640;
-    fn view(&(cached, scroll_y): &(bool, f32), _: &mut crate::Cx<(bool, f32)>) -> crate::El {
-        let mut sheet = crate::el()
-            .absolute(0.0, -scroll_y)
+fn gpu_drop_shadow_cached_layer_and_descendant_are_rejected_from_tiled() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    const W: u32 = 320;
+    const H: u32 = 320;
+    let target = crate::render::Offscreen::new(&gpu.device, W, H);
+
+    // 1. Cached parent containing a drop_shadow child: scope_is_tileable must reject tiling.
+    fn child_shadow_view(_: &(), _: &mut crate::Cx<()>) -> crate::El {
+        let shadow = crate::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.8 };
+        let sheet = crate::el()
             .size(640.0, 6000.0)
-            .motion(crate::Spring::NONE)
-            .opacity(0.75)
-            .fill(crate::Color { r: 0.15, g: 0.25, b: 0.45, a: 1.0 })
-            // Spans the vertical x=512 tile seam and horizontal y=512 tile seam.
-            .child(crate::el().absolute(480.0, 480.0).size(80.0, 80.0).fill(crate::Color { r: 0.9, g: 0.3, b: 0.1, a: 1.0 }))
-            // Overlapping translucent rect verifying single-pass group opacity across seams.
-            .child(crate::el().absolute(496.0, 496.0).size(48.0, 48.0).fill(crate::Color { r: 0.1, g: 0.85, b: 0.4, a: 0.5 }))
-            // Band in row 2 (y = 1024..1536) revealed on scroll.
-            .child(crate::el().absolute(20.0, 1050.0).size(600.0, 120.0).fill(crate::Color { r: 0.95, g: 0.8, b: 0.1, a: 1.0 }));
-        if cached {
-            sheet = sheet.cache();
-        }
+            .cache()
+            .fill(crate::Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 })
+            .child(
+                crate::el()
+                    .absolute(20.0, 20.0)
+                    .size(120.0, 80.0)
+                    .fill(crate::Color { r: 0.9, g: 0.9, b: 0.9, a: 1.0 })
+                    .drop_shadow(0.0, 8.0, 12.0, shadow),
+            );
+        crate::el().size(W as f32, H as f32).child(sheet)
+    }
+    let mut rt_child = crate::Runtime::new((), child_shadow_view, (W as f32, H as f32), crate::Env::new(true, 1.0));
+    rt_child.frame(0.0);
+    let mut ren_child = Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
+    ren_child.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt_child);
+    assert!(
+        ren_child.layers.planner.dispositions.iter().all(|d| !matches!(d, Disposition::Tiled { .. })),
+        "cached scope containing a drop_shadow descendant must never route to Disposition::Tiled: {:?}",
+        ren_child.layers.planner.dispositions,
+    );
+
+    // 2. Same-element .cache().drop_shadow(..): runtime emits the drop_shadow wrapper outside the
+    //    separate inner cache marker, so the outer wrapper renders offscreen and preserves its shadow.
+    fn same_el_view(_: &(), _: &mut crate::Cx<()>) -> crate::El {
+        let white = crate::Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+        let black = crate::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        crate::el().size(W as f32, H as f32).fill(white).child(
+            crate::el()
+                .absolute(20.0, 20.0)
+                .size(120.0, 6000.0)
+                .cache()
+                .fill(white)
+                .drop_shadow(24.0, 0.0, 4.0, black),
+        )
+    }
+    let mut rt_same = crate::Runtime::new((), same_el_view, (W as f32, H as f32), crate::Env::new(true, 1.0));
+    rt_same.frame(0.0);
+    let mut ren_same = Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
+    ren_same.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt_same);
+    let ds_idx = ren_same
+        .layers
+        .plan
+        .iter()
+        .position(|l| l.drop_shadow.is_some())
+        .expect("same-element .cache().drop_shadow() must emit outer drop_shadow layer");
+    assert!(
+        matches!(ren_same.layers.planner.dispositions[ds_idx], Disposition::Render { .. }),
+        "outer drop_shadow wrapper must render offscreen, not tile: {:?}",
+        ren_same.layers.planner.dispositions,
+    );
+    let img = target.read(&gpu.device);
+    let shadow_idx = ((60 * W + 152) * 4) as usize;
+    assert!(
+        img[shadow_idx + 1] < 200,
+        "drop shadow on cached element must remain visible: rgba={:?}",
+        &img[shadow_idx..shadow_idx + 4],
+    );
+}
+
+#[test]
+fn gpu_warm_tiled_cache_stays_visible_when_ancestor_activates_scroll_fade_blur() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    const W: u32 = 240;
+    const H: u32 = 240;
+
+    fn view(&oversized: &bool, _: &mut crate::Cx<bool>) -> crate::El {
+        let child_h = if oversized { 6000.0 } else { 2048.0 };
+        let content = crate::el()
+            .size(W as f32, child_h)
+            .cache()
+            .fill(crate::Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 });
         crate::el()
             .size(W as f32, H as f32)
-            .fill(crate::Color { r: 0.08, g: 0.09, b: 0.12, a: 1.0 })
-            .child(sheet)
+            .fill(crate::Color { r: 0.05, g: 0.05, b: 0.08, a: 1.0 })
+            .child(
+                crate::col()
+                    .key("vp")
+                    .size(W as f32, H as f32)
+                    .scroll(crate::ScrollSpec::default())
+                    .scroll_fade(crate::ScrollFade::strength(48.0).blur(7.7).with_end(crate::ScrollFade::strength(16.0)))
+                    .child(content),
+            )
     }
 
-    let Some(gpu) = Gpu::test_headless() else { return };
-    let fmt = wgpu::TextureFormat::Bgra8Unorm;
-    let out_cached = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
-    let out_ref = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
-    let mut renderer = Renderer::new(&gpu.device, fmt);
-    let mut ref_renderer = Renderer::new(&gpu.device, fmt);
-
-    let mut rt = crate::Runtime::new((true, 0.0), view, (W as f32, H as f32), crate::Env::new(true, 1.0));
-    let mut rt_ref = crate::Runtime::new((false, 0.0), view, (W as f32, H as f32), crate::Env::new(true, 1.0));
-    rt.set_srgb_blend(true);
-    rt_ref.set_srgb_blend(true);
-
-    // Frame 1: cold 640x6000 cached layer (642x6002 with 1 px rect AA pad) in 640x640 viewport
-    // -> 2x2 = 4 tiles: 512x512 + 130x512 (rounded to 192x512 64-px bucket) per row.
-    rt.frame(0.0);
-    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out_cached, &mut rt);
-    assert!(
-        renderer.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
-        "oversized cache must use Disposition::Tiled: {:?}",
-        renderer.layers.planner.dispositions,
-    );
-    let s1 = renderer.layer_stats();
-    let row_bytes = (512u64 + 192) * 512 * 4;
-    assert_eq!(s1.targets, 4);
-    assert_eq!(s1.bytes, 2 * row_bytes, "must allocate only visible 2x2 tiles");
-    assert_eq!(s1.extra_passes, 4);
-
-    // Pixel parity vs uncached reference, including directly across x=511/512 and y=511/512 seams.
-    rt_ref.frame(0.0);
-    ref_renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out_ref, &mut rt_ref);
-    let px_c = out_cached.read(&gpu.device);
-    let px_r = out_ref.read(&gpu.device);
-    for y in [10u32, 490, 511, 512, 520, 620] {
-        for x in [10u32, 490, 511, 512, 520, 620] {
-            let at = ((y * W + x) * 4) as usize;
-            for c in 0..4 {
-                assert!(
-                    px_c[at + c].abs_diff(px_r[at + c]) <= 2,
-                    "seam/parity mismatch at ({x},{y}) ch={c}: tiled={} ref={}",
-                    px_c[at + c],
-                    px_r[at + c],
-                );
-            }
+    let target = crate::render::Offscreen::new(&gpu.device, W, H);
+    for oversized in [true, false] {
+        let mut rt = crate::Runtime::new(oversized, view, (W as f32, H as f32), crate::Env::new(true, 1.0));
+        let mut renderer = Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
+        if !oversized {
+            renderer.set_cache_budget(512 * 1024);
         }
-    }
 
-    // Frame 2: warm static frame hits all 4 tiles with zero GPU raster passes & elides children.
-    let allocs_after_f1 = s1.allocations;
-    rt.invalidate();
-    rt.frame(1.0 / 60.0);
-    let (_, _, _, elided) = find_cache_marker(&rt.instances).expect("marker present");
-    assert!(elided, "warm tiled frame must elide subtree");
-    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out_cached, &mut rt);
-    assert_eq!(renderer.layer_stats().extra_passes, 0);
-    assert_eq!(renderer.layer_stats().allocations, allocs_after_f1);
-
-    // Frame 3: small scroll inside rows 0..2 reuses all 4 tiles with zero raster passes.
-    rt.update(|s, tx| { s.1 = 100.0; tx.motion(crate::Spring::NONE); });
-    rt.frame(1.0 / 60.0);
-    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out_cached, &mut rt);
-    assert_eq!(renderer.layer_stats().extra_passes, 0);
-    assert_eq!(renderer.layer_stats().allocations, allocs_after_f1);
-
-    // Frame 4: scroll revealing row 2 (y = 1023..1535) rasterizes ONLY the 2 new row-2 tiles.
-    rt.update(|s, tx| { s.1 = 450.0; tx.motion(crate::Spring::NONE); });
-    rt.frame(1.0 / 60.0);
-    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out_cached, &mut rt);
-    let s4 = renderer.layer_stats();
-    assert_eq!(s4.extra_passes, 2, "only row 2 (2 tiles) should rasterize");
-    assert_eq!(s4.targets, 6);
-    assert_eq!(s4.bytes, 3 * row_bytes);
-
-    rt_ref.update(|s, tx| { s.1 = 450.0; tx.motion(crate::Spring::NONE); });
-    rt_ref.frame(1.0 / 60.0);
-    ref_renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out_ref, &mut rt_ref);
-    let px_c4 = out_cached.read(&gpu.device);
-    let px_r4 = out_ref.read(&gpu.device);
-    let band_at = ((610 * W + 100) * 4) as usize; // world y = 1060 inside yellow row-2 band
-    for c in 0..4 {
-        assert!(
-            px_c4[band_at + c].abs_diff(px_r4[band_at + c]) <= 2,
-            "row-2 band mismatch ch={c}: tiled={} ref={}",
-            px_c4[band_at + c],
-            px_r4[band_at + c],
-        );
-    }
-}
-
-#[test]
-fn gpu_tiled_el_cache_evicts_lru_and_recycles_within_tight_budget() {
-    // 500x12000 expands to 502x12002 with 1 px `GROW_RECT_PAD`, fitting in a single 512x512
-    // column/row tile bucket per 512 px scroll step inside the 500x500 viewport.
-    const W: u32 = 500;
-    const H: u32 = 500;
-    fn view(scroll_y: &f32, _: &mut crate::Cx<f32>) -> crate::El {
-        crate::el().size(W as f32, H as f32).child(
-            crate::el()
-                .absolute(0.0, -*scroll_y)
-                .size(W as f32, 12_000.0)
-                .motion(crate::Spring::NONE)
-                .cache()
-                .fill(crate::Color { r: 0.2, g: 0.5, b: 0.8, a: 1.0 }),
-        )
-    }
-
-    let Some(gpu) = Gpu::test_headless() else { return };
-    let fmt = wgpu::TextureFormat::Bgra8Unorm;
-    let out = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
-    let mut renderer = Renderer::new(&gpu.device, fmt);
-    let budget = 3 * 512 * 512 * 4; // 3 full SDR tiles max (3 MiB)
-    renderer.set_cache_budget(budget);
-    let mut rt = crate::Runtime::new(0.0f32, view, (W as f32, H as f32), crate::Env::new(true, 1.0));
-    rt.set_srgb_blend(true);
-
-    let mut allocs_at_cap = 0u64;
-    for row in 0..6u32 {
-        rt.update(|y, tx| { *y = (row * 512) as f32; tx.motion(crate::Spring::NONE); });
-        rt.frame(1.0 / 60.0);
-        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out, &mut rt);
+        // Frame 1 at scroll 0: ScrollFade::blur is inactive, so El::cache warms and tiles.
+        rt.frame(0.0);
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
         assert!(
             renderer.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
-            "row {row}: oversized cache must use Disposition::Tiled",
+            "at scroll 0 (blur inactive) cache should tile first (oversized={oversized}): {:?}",
+            renderer.layers.planner.dispositions,
         );
-        let stats = renderer.layer_stats();
-        assert!(stats.bytes <= budget, "row {row}: bytes {} exceeded budget {budget}", stats.bytes);
-        assert!(stats.targets <= 3, "row {row}: targets {} exceeded 3", stats.targets);
-        if row == 2 {
-            allocs_at_cap = stats.allocations;
-        } else if row > 2 {
-            assert_eq!(
-                stats.allocations, allocs_at_cap,
-                "row {row}: scrolling past budget must recycle exact 512x512 tile textures with zero new allocations",
-            );
-        }
+        assert!(
+            !rt.text.atlas.resident_cache_tiles.is_empty(),
+            "tiled cache must populate resident_cache_tiles before blur activates (oversized={oversized})",
+        );
+
+        // Frame 2: scrolling activates ancestor ScrollFade::blur; runtime must not elide warm tiles.
+        rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 120.0));
+        rt.frame(1.0 / 60.0);
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+        assert!(
+            renderer.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::ScrollFadeBlur { .. })),
+            "scrolled outer viewport must activate ScrollFadeBlur (oversized={oversized}): {:?}",
+            renderer.layers.planner.dispositions,
+        );
+        assert!(
+            renderer.layers.planner.dispositions.iter().all(|d| !matches!(d, Disposition::Tiled { .. })),
+            "warm tiled cache must fall off Disposition::Tiled under active ScrollFadeBlur (oversized={oversized}): {:?}",
+            renderer.layers.planner.dispositions,
+        );
+        let img = target.read(&gpu.device);
+        let idx = ((36 * W + 120) * 4) as usize;
+        assert!(
+            img[idx + 1] > 80,
+            "warm tiled cache must stay visible inside blurred strip on transition frame (oversized={oversized}): rgba={:?}",
+            &img[idx..idx + 4],
+        );
     }
 }
 
 #[test]
-fn gpu_tiled_el_cache_falls_back_when_visible_tiles_exceed_budget() {
-    const W: u32 = 512;
-    const H: u32 = 800; // requires 2 rows = 2 MiB at 4 B/px SDR
-    fn view(_: &(), _: &mut crate::Cx<()>) -> crate::El {
-        crate::el().size(W as f32, H as f32).child(
-            crate::el()
-                .size(512.0, 8000.0)
-                .cache()
-                .fill(crate::Color { r: 0.7, g: 0.2, b: 0.3, a: 1.0 }),
-        )
+fn gpu_cached_child_inside_scroll_fade_blur_is_not_tiled_and_stays_visible() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    const W: u32 = 240;
+    const H: u32 = 240;
+
+    fn view(&oversized: &bool, _: &mut crate::Cx<bool>) -> crate::El {
+        let child_h = if oversized { 6000.0 } else { 2048.0 };
+        let content = crate::el()
+            .size(W as f32, child_h)
+            .cache()
+            .fill(crate::Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 });
+        crate::el()
+            .size(W as f32, H as f32)
+            .fill(crate::Color { r: 0.05, g: 0.05, b: 0.08, a: 1.0 })
+            .child(
+                crate::col()
+                    .key("vp")
+                    .size(W as f32, H as f32)
+                    .scroll(crate::ScrollSpec::default())
+                    .scroll_fade(crate::ScrollFade::strength(48.0).blur(7.7))
+                    .child(content),
+            )
     }
 
-    let Some(gpu) = Gpu::test_headless() else { return };
-    let fmt = wgpu::TextureFormat::Bgra8Unorm;
-    let out = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
-    let mut renderer = Renderer::new(&gpu.device, fmt);
-    renderer.set_cache_budget(512 * 512 * 4); // 1 MiB < 2 MiB needed for visible tiles
-    let mut rt = crate::Runtime::new((), view, (W as f32, H as f32), crate::Env::new(true, 1.0));
-    rt.set_srgb_blend(true);
+    let target = crate::render::Offscreen::new(&gpu.device, W, H);
+    for oversized in [true, false] {
+        let mut rt = crate::Runtime::new(oversized, view, (W as f32, H as f32), crate::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 120.0));
+        rt.frame(1.0 / 60.0);
 
-    rt.frame(0.0);
-    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out, &mut rt);
-    assert!(
-        !renderer.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
-        "over-budget visible tile set must fall back cleanly",
-    );
-    assert!(rt.text.atlas.resident_caches.is_empty());
-    assert!(rt.text.atlas.resident_cache_tiles.is_empty());
-    let px = out.read(&gpu.device);
-    let mid = ((600 * W + 256) * 4) as usize;
-    assert_eq!(px[mid + 3], 255, "fallback must still draw visible lower pixels");
-    assert!(px[mid + 2] > px[mid + 1], "fallback must preserve red-dominant BGRA fill");
+        let mut renderer = Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
+        if !oversized {
+            renderer.set_cache_budget(512 * 1024);
+        }
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+        assert!(
+            renderer.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::ScrollFadeBlur { .. })),
+            "outer scroll container must keep ScrollFadeBlur (oversized={oversized}): {:?}",
+            renderer.layers.planner.dispositions,
+        );
+        assert!(
+            renderer.layers.planner.dispositions.iter().all(|d| !matches!(d, Disposition::Tiled { .. })),
+            "El::cache inside ScrollFadeBlur must never route to Disposition::Tiled (oversized={oversized}): {:?}",
+            renderer.layers.planner.dispositions,
+        );
+        let img = target.read(&gpu.device);
+        let idx = ((36 * W + 120) * 4) as usize;
+        assert!(
+            img[idx + 1] > 80,
+            "cached content inside blurred strip must remain visible (oversized={oversized}): rgba={:?}",
+            &img[idx..idx + 4],
+        );
+    }
 }
+
+#[path = "tiles_gpu_tests.rs"]
+mod gpu_cache_tests;
+#[path = "tiles_cull_tests.rs"]
+mod cull_tests;

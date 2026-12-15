@@ -3,94 +3,109 @@
 
 use rune_paint::{Blend, ClipCurve, Instance, Kind, LayerSpec};
 
-use super::RetainedOpenArgs;
+mod fresh_paint;
+mod traits;
+pub(in crate::runtime::paint) use fresh_paint::BakedRetainedFallback;
+#[cfg(test)]
+pub(in crate::runtime::paint) use fresh_paint::repack_fade_for_clip;
+
 use crate::present::{
     CapturedLayer, FallbackReason, LayerTraits, MAX_OVERLAY_OCCLUDERS, OpenRetainedCapture,
     PresentRect, intersect_instance_clip,
 };
 use crate::runtime::RuntimeCore;
+use crate::runtime::paint::pixel_snap;
+
+impl crate::runtime::paint::state::PaintState {
+    /// Returns `true` when any host/offscreen effect side-table holds entries whose instance
+    /// indices are not re-based by `apply_composite_shifts` during presenter-only re-composition.
+    #[inline]
+    pub(super) fn has_untracked_recomposite_effects(&self) -> bool {
+        !self.host_dot_cycles.is_empty()
+            || !self.layer_drop_shadows.is_empty()
+            || !self.layer_motion_blurs.is_empty()
+            || !self.layer_scroll_fade_blurs.is_empty()
+            || !self.backdrop_filters.is_empty()
+    }
+}
 
 impl RuntimeCore {
-    /// Scans the subtree rooted at `root_idx` for static/runtime Phase 1 exclusion traits.
-    pub(super) fn detect_subtree_traits(
-        &self,
-        root_idx: usize,
-        args: RetainedOpenArgs,
-    ) -> LayerTraits {
-        let mut traits = LayerTraits::SUPPORTED_2D;
-        if args.blur > 0.0 {
-            traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
+    /// Populates `overlay_occluders` topmost-first (fail-closed past 512), commits all captured
+    /// retained layers to the presenter, and composites the active `PresentedFrame` into
+    /// `self.instances` and live `.hit()` `self.hit.overlay_hits`.
+    pub(in crate::runtime::paint) fn finish_retained_paint(&mut self) {
+        if self.paint.present.is_none() || self.paint.is_snapshot() {
+            return;
         }
-        if args.has_rounded_clip || args.fade != [0.0; 4] {
-            traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
-        }
-        if args.is_turned {
-            traits = traits.union(LayerTraits::SUPPORTED_2D.with_projective_3d());
-        }
-        if args.in_cache || args.lifted {
-            traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
-        }
-        let app_ime = self.edit.app_ime_composing();
-        let n_nodes = self.tree.nodes.len();
-        for j in root_idx..n_nodes {
-            if j > root_idx && !self.is_descendant_of(j, root_idx) {
-                break;
+        self.certify_captured_scroll_chrome();
+        self.populate_overlay_occluders();
+
+        let vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
+        let scale = self.env.scale;
+        let now_s = self.present_clock_s();
+        let track_marks = self.track_marks;
+        let Some(mut bridge) = self.paint.present.take() else {
+            return;
+        };
+        let keep_rearm = bridge.wants_lazy_pose_arm()
+            && (self.passthrough_scrollport_virtual_filling(&bridge)
+                || self.passthrough_scrollport_sticky_clamped(&bridge));
+        let preserve_scroll = std::mem::take(&mut self.paint.keep.retained.preserve_scroll_on_next_commit);
+        let frame = bridge.commit_captures(vp, scale, now_s);
+        if bridge.contents.is_empty() {
+            bridge.clear_base_stream();
+            if keep_rearm {
+                bridge.request_same_gesture_rearm();
             }
-            let node = &self.tree.nodes[j];
-            if node.vis.surface.is_some() {
-                traits = traits.union(LayerTraits::SUPPORTED_2D.with_external_surface());
+            self.clear_active_retained_upload_sig();
+        } else if let Some(mut frame) = frame {
+            if !preserve_scroll {
+                self.sync_viewport_scroll_offsets_after_commit(&mut bridge, &mut frame, now_s);
             }
-            if node.vis.slant != 0.0 {
-                traits = traits.union(LayerTraits::SUPPORTED_2D.with_projective_3d());
-            }
-            if node.vis.clip_radius.is_some()
-                || node.vis.clip_corners.is_some()
-                || !node.vis.cutouts.is_empty()
-            {
-                traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
-            }
-            if j > root_idx && node.vis_flags.raise() {
-                traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
-            }
-            if node.ime_cursor() && app_ime {
-                traits = traits.union(LayerTraits::SUPPORTED_2D.with_composing_ime());
-            }
-            if let Some(vc) = node.vis.cold.get() {
-                if vc.backdrop_blur > 0.0 {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
-                }
-                if vc.effect.is_some() {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_external_surface());
-                }
-                if vc.affine.is_some() {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_projective_3d());
-                }
-                if vc.mask.is_some() || vc.shader.is_some() {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
-                }
-            }
-            if let Some(c) = node.cold.get() {
-                if c.native_view.is_some() {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_external_surface());
-                }
-                if c.material.is_some() {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
-                }
-                if c.sticky.is_some()
-                    || (j > root_idx && (c.above.is_some() || c.retained_layer.is_some()))
-                    || node.is_portal_surface()
+            bridge.save_base_and_composite(
+                &frame,
+                &mut self.instances,
+                &mut self.marks,
+                &mut self.hit.overlay_hits,
+                track_marks,
                 {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
-                }
-                if c.input
-                    .as_deref()
-                    .is_some_and(|inp| inp.edit.preedit().is_some())
-                {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_composing_ime());
-                }
+                    #[cfg(feature = "media")]
+                    {
+                        self.surfaces.iter().map(|s| s.before_instance)
+                    }
+                    #[cfg(not(feature = "media"))]
+                    {
+                        std::iter::empty::<u32>()
+                    }
+                },
+                self.paint.element_shaders.iter().map(|e| e.layer_instance),
+                self.paint.layer_masks.iter().map(|m| m.layer_instance),
+            );
+            apply_composite_shifts(
+                &bridge,
+                &mut self.surfaces,
+                &mut self.paint.element_shaders,
+                &mut self.paint.layer_masks,
+            );
+            for ds in &mut self.paint.layer_drop_shadows {
+                ds.layer_instance = bridge.shifts.offset_for(ds.layer_instance);
             }
+            for mb in &mut self.paint.layer_motion_blurs {
+                mb.layer_instance = bridge.shifts.offset_for(mb.layer_instance);
+            }
+            for sfb in &mut self.paint.layer_scroll_fade_blurs {
+                shift_scroll_fade_blur_for_splice(sfb, &bridge.shifts, &mut self.instances);
+            }
+            for bf in &mut self.paint.backdrop_filters {
+                bf.instance = bridge.shifts.offset_for(bf.instance);
+            }
+            self.record_active_retained_upload_sig(&bridge, &frame);
+            self.apply_retained_cycle_shifts(&bridge, &frame);
+        } else {
+            self.clear_active_retained_upload_sig();
         }
-        traits
+        self.paint.present = Some(bridge);
+        self.sync_captured_drawn_rects_latest();
     }
 
     /// Applies the layer's live fallback translation, scroll offset, outer rectangular clip, and
@@ -102,37 +117,224 @@ impl RuntimeCore {
         traits: LayerTraits,
         reason: FallbackReason,
     ) {
-        let pose = self
-            .paint
-            .present
-            .as_deref()
-            .map(|b| b.fallback_pose_for(&cap.spec))
-            .unwrap_or(crate::present::FallbackPose {
-                translation: cap.spec.translation,
-                opacity: cap.spec.opacity,
-                scroll_delta: rune_motion::Vec2::ZERO,
-                force_isolated: cap.spec.force_isolated || cap.spec.opacity < 1.0 - 1e-4,
-            });
+        // Stationary real scrollports (`fixed_viewport_box` or pass-through `traits.is_eligible()`)
+        // already baked the live `ScrollState` offset into `self.instances[inst_start..]`; use an
+        // identity pose so fallback never double-applies a prior capture's relative `scroll_delta`.
+        let pose = if traits.is_eligible() || cap.fixed_viewport_box {
+            super::passthrough::IDENTITY_FALLBACK_POSE
+        } else {
+            self.paint
+                .present
+                .as_deref()
+                .map(|b| b.fallback_pose_for(&cap.spec))
+                .unwrap_or(crate::present::FallbackPose {
+                    translation: cap.spec.translation,
+                    opacity: cap.spec.opacity,
+                    scroll_delta: rune_motion::Vec2::ZERO,
+                    force_isolated: cap.spec.force_isolated || cap.spec.opacity < 1.0 - 1e-4,
+                    has_active_motion: false,
+                })
+        };
         let s = cap.dpi_scale;
         let dx_pt = pose.translation.x - pose.scroll_delta.x;
         let dy_pt = pose.translation.y - pose.scroll_delta.y;
-        let dx_px = (dx_pt * s).round();
-        let dy_px = (dy_pt * s).round();
+        let inst_start = cap.inst_start.min(self.instances.len());
+        let baked_gliding = self
+            .paint
+            .present
+            .as_deref_mut()
+            .and_then(|b| b.open_fallback_baked.take())
+            .filter(|&(node_idx, _, _, _)| node_idx == cap.node_index)
+            .map(|(_, gliding, _, _)| gliding);
+        let (dx_px, dy_px, subpx_motion, shifted_bounds) = if let Some(gliding) = baked_gliding {
+            // Pose translation/scroll was freshly painted through `RigidGlide` in `build()`:
+            // keep true eased coordinates intact without post-hoc slice translation or rounding.
+            (0.0, 0.0, gliding, cap.base_bounds)
+        } else {
+            let mut has_atlas_glyph = false;
+            let mut has_triangle = false;
+            for inst in &self.instances[inst_start..] {
+                match inst.kind() {
+                    Some(Kind::Triangle) => has_triangle = true,
+                    Some(Kind::Glyph) if inst.radii[3] == 0.0 => has_atlas_glyph = true,
+                    _ => {}
+                }
+            }
+            let has_unshiftable_shape = self.paint.fast.retained_unshiftable_shape
+                || self.subtree_has_unshiftable_shape(cap.node_index);
+            let n = &self.tree.nodes[cap.node_index];
+            let has_own_rigid_owner = n.scroll.is_some() || n.scroll_axes.x() || n.growth.is_some();
+            let mut snap_off = n.vis_flags.no_pixel_snap();
+            if !snap_off {
+                let mut cur = n.parent();
+                while let Some(p) = cur {
+                    if self.tree.nodes[p].vis_flags.no_pixel_snap() {
+                        snap_off = true;
+                        break;
+                    }
+                    cur = self.tree.nodes[p].parent();
+                }
+            }
+            let parent_rigid = self.paint.fast.retained_parent_rigid;
+            let has_scroll_delta = pose.scroll_delta != rune_motion::Vec2::ZERO;
+            let raw_dx_px = dx_pt * s;
+            let raw_dy_px = dy_pt * s;
+            let is_frac = (raw_dx_px - raw_dx_px.round()).abs() >= pixel_snap::RIGID_EPS
+                || (raw_dy_px - raw_dy_px.round()).abs() >= pixel_snap::RIGID_EPS;
+            let has_shift = is_frac || raw_dx_px.round() != 0.0 || raw_dy_px.round() != 0.0;
+            let has_unquantized_tri = has_triangle
+                && (self.paint.fast.retained_unquantized_tri
+                    || self.paint.keep.subtree_shift_vis_cleared(cap.node_index)
+                    || self.subtree_has_unquantized_shape_ops(cap.node_index));
+            let bounds = PresentRect::new(
+                cap.base_bounds.x + pose.translation.x,
+                cap.base_bounds.y + pose.translation.y,
+                cap.base_bounds.w,
+                cap.base_bounds.h,
+            );
+            let scroll_key = rune_motion::NodeId(cap.root_node.0 | (1u64 << 63));
+            let fade_margin = if is_frac
+                || self.paint.pixel_snap.has_active_rigid(cap.root_node)
+                || self.paint.pixel_snap.has_active_rigid(scroll_key)
+            {
+                1.5
+            } else {
+                0.0
+            };
+            let approx_eff_clip_px = if cap.spec.scroll.is_some() {
+                let snap_edge = |v: f32| if fade_margin > 0.0 { v } else { v.round() };
+                [
+                    cap.outer_clip_px[0].max(snap_edge(bounds.x * s)),
+                    cap.outer_clip_px[1].max(snap_edge(bounds.y * s)),
+                    cap.outer_clip_px[2].min(snap_edge(bounds.right() * s)),
+                    cap.outer_clip_px[3].min(snap_edge(bounds.bottom() * s)),
+                ]
+            } else {
+                cap.outer_clip_px
+            };
+            let approx_clip_empty = approx_eff_clip_px[2] <= approx_eff_clip_px[0]
+                || approx_eff_clip_px[3] <= approx_eff_clip_px[1];
+            let needs_retry_for_fade = pose.opacity > 0.0
+                && !approx_clip_empty
+                && fresh_paint::slice_fade_needs_fresh_paint(
+                    &self.instances[inst_start..],
+                    raw_dx_px,
+                    raw_dy_px,
+                    fade_margin,
+                    approx_eff_clip_px,
+                    self.paint.fast.retained_outer_fade,
+                    self.paint.fast.retained_outer_fade_origin,
+                );
+            let needs_retry_for_rigid = is_frac
+                && !snap_off
+                && (parent_rigid != [0.0; 2]
+                    || (has_scroll_delta
+                        && (has_own_rigid_owner || pose.translation != rune_motion::Vec2::ZERO)));
+            // Match `shift.rs` and `cycle/scroll.rs`: reject slice replay when the fallback slice
+            // would tighten an active fade edge without its unquantized origin, contains
+            // unquantized / expanded-stroke or gradient triangles under ANY nonzero shift (integer
+            // or fractional — since `f32` vertex addition is not associative across exponent
+            // binades), or contains an atlas glyph mask, an unshiftable shape, active
+            // `pixel_snap.easing()`, or coupled parent/scroll rigid offsets under a fractional
+            // pose.
+            if (needs_retry_for_fade
+                || (has_shift && has_unquantized_tri)
+                || (is_frac
+                    && (has_atlas_glyph
+                        || self.paint.pixel_snap.easing()
+                        || has_unshiftable_shape
+                        || needs_retry_for_rigid)))
+                && let Some(bridge) = self.paint.present.as_deref_mut()
+                && !bridge
+                    .fallback_fresh_ids
+                    .iter()
+                    .any(|&(id, _)| id == cap.spec.id)
+            {
+                bridge.fallback_fresh_ids.push((cap.spec.id, reason));
+                bridge.retry_fallback_build = true;
+                return;
+            }
+            let (dx, dy, subpx) = if snap_off {
+                (raw_dx_px, raw_dy_px, is_frac)
+            } else if !has_scroll_delta && !has_own_rigid_owner && parent_rigid == [0.0; 2] {
+                // Step `RigidGlide` identically to `maybe_prepare_retained_fallback_paint` so
+                // static vector layers crossing half-pixel edges (e.g. 0.49 -> 0.51 px) ease
+                // smoothly and match fresh paint coordinates instead of snap-jumping 1 px.
+                if pose.translation != rune_motion::Vec2::ZERO
+                    || self.paint.pixel_snap.has_active_rigid(cap.root_node)
+                {
+                    let raw = [
+                        pixel_snap::quantize_px(pose.translation.x * s),
+                        pixel_snap::quantize_px(pose.translation.y * s),
+                    ];
+                    let was_eligible_moving = self
+                        .paint
+                        .present
+                        .as_deref()
+                        .and_then(|b| b.latest_frame())
+                        .is_some_and(|f| f.layer(cap.spec.id).is_some_and(|l| l.has_active_motion));
+                    if was_eligible_moving && !self.paint.pixel_snap.has_rigid_track(cap.root_node)
+                    {
+                        self.paint.pixel_snap.seed_moving_rigid(cap.root_node, raw);
+                    }
+                    let moving = [
+                        pose.has_active_motion && pose.translation.x != 0.0,
+                        pose.has_active_motion && pose.translation.y != 0.0,
+                    ];
+                    let (corr, gliding) = self.paint.pixel_snap.rigid_glide(
+                        cap.root_node,
+                        raw,
+                        moving,
+                        [false, false],
+                        true,
+                    );
+                    let eff = pixel_snap::rigid_shift_px(raw, corr, gliding);
+                    (eff[0], eff[1], gliding[0] || gliding[1])
+                } else {
+                    (0.0, 0.0, false)
+                }
+            } else if has_scroll_delta
+                && pose.translation == rune_motion::Vec2::ZERO
+                && !has_own_rigid_owner
+                && parent_rigid == [0.0; 2]
+            {
+                let raw = [
+                    pixel_snap::quantize_px(-pose.scroll_delta.x * s),
+                    pixel_snap::quantize_px(-pose.scroll_delta.y * s),
+                ];
+                let moving = [
+                    pose.has_active_motion && pose.scroll_delta.x != 0.0,
+                    pose.has_active_motion && pose.scroll_delta.y != 0.0,
+                ];
+                let (corr, gliding) = self.paint.pixel_snap.rigid_glide(
+                    scroll_key,
+                    raw,
+                    moving,
+                    [false, false],
+                    true,
+                );
+                let eff = pixel_snap::rigid_shift_px(raw, corr, gliding);
+                (eff[0], eff[1], gliding[0] || gliding[1])
+            } else {
+                let subpx = pose.has_active_motion && is_frac;
+                let (dx, dy) = if subpx {
+                    (raw_dx_px, raw_dy_px)
+                } else {
+                    (raw_dx_px.round(), raw_dy_px.round())
+                };
+                (dx, dy, subpx)
+            };
+            (dx, dy, subpx, bounds)
+        };
         let dx_pt_snapped = dx_px / s;
         let dy_pt_snapped = dy_px / s;
-
-        let shifted_bounds = PresentRect::new(
-            cap.base_bounds.x + pose.translation.x,
-            cap.base_bounds.y + pose.translation.y,
-            cap.base_bounds.w,
-            cap.base_bounds.h,
-        );
-        let eff_clip_px = if cap.spec.scroll.is_some() {
+        let eff_clip_px = if cap.spec.scroll.is_some() && baked_gliding.is_none() {
+            let snap_edge = |v: f32| if subpx_motion { v } else { v.round() };
             [
-                cap.outer_clip_px[0].max((shifted_bounds.x * s).round()),
-                cap.outer_clip_px[1].max((shifted_bounds.y * s).round()),
-                cap.outer_clip_px[2].min((shifted_bounds.right() * s).round()),
-                cap.outer_clip_px[3].min((shifted_bounds.bottom() * s).round()),
+                cap.outer_clip_px[0].max(snap_edge(shifted_bounds.x * s)),
+                cap.outer_clip_px[1].max(snap_edge(shifted_bounds.y * s)),
+                cap.outer_clip_px[2].min(snap_edge(shifted_bounds.right() * s)),
+                cap.outer_clip_px[3].min(snap_edge(shifted_bounds.bottom() * s)),
             ]
         } else {
             cap.outer_clip_px
@@ -144,10 +346,9 @@ impl RuntimeCore {
             eff_clip_px[3] / s,
         ];
         let clip_empty = eff_clip_px[2] <= eff_clip_px[0] || eff_clip_px[3] <= eff_clip_px[1];
-
-        let inst_start = cap.inst_start.min(self.instances.len());
         if pose.opacity <= 0.0 || clip_empty {
             self.instances.truncate(inst_start);
+            self.paint.truncate_selection_rects(inst_start);
             if self.track_marks && self.marks.len() > inst_start {
                 self.marks.truncate(inst_start);
             }
@@ -159,6 +360,18 @@ impl RuntimeCore {
             self.paint
                 .layer_masks
                 .truncate(cap.mask_start.min(self.paint.layer_masks.len()));
+            self.paint
+                .layer_motion_blurs
+                .retain(|mb| (mb.layer_instance as usize) < inst_start);
+            self.paint
+                .layer_scroll_fade_blurs
+                .retain(|sfb| (sfb.layer_instance as usize) < inst_start);
+            self.paint
+                .layer_drop_shadows
+                .retain(|ds| (ds.layer_instance as usize) < inst_start);
+            self.paint
+                .backdrop_filters
+                .retain(|bf| (bf.instance as usize) < inst_start);
             self.paint
                 .materials
                 .truncate(cap.material_start.min(self.paint.materials.len()));
@@ -179,17 +392,41 @@ impl RuntimeCore {
                 .truncate(cap.overlay_start.min(self.hit.overlay_hits.len()));
             self.hit.invalidate_grids();
         } else {
+            let outer_fade = self.paint.fast.retained_outer_fade;
+            let outer_fade_origin = self.paint.fast.retained_outer_fade_origin;
             for inst in &mut self.instances[inst_start..] {
                 if !matches!(inst.kind(), Some(Kind::LayerEnd)) {
                     if dx_px != 0.0 || dy_px != 0.0 {
                         inst.translate(dx_px, dy_px);
                     }
-                    inst.clip = intersect_instance_clip(inst.clip, eff_clip_px);
+                    let prev_clip = inst.clip;
+                    let next_clip = intersect_instance_clip(prev_clip, eff_clip_px);
+                    if next_clip != prev_clip {
+                        if !fresh_paint::repack_fade_for_clip(
+                            inst,
+                            prev_clip,
+                            next_clip,
+                            outer_fade,
+                            outer_fade_origin,
+                        ) && let Some(bridge) = self.paint.present.as_deref_mut()
+                            && !bridge
+                                .fallback_fresh_ids
+                                .iter()
+                                .any(|&(id, _)| id == cap.spec.id)
+                        {
+                            bridge.fallback_fresh_ids.push((cap.spec.id, reason));
+                            bridge.retry_fallback_build = true;
+                            return;
+                        }
+                        inst.clip = next_clip;
+                    }
                 }
             }
+            #[cfg(feature = "media")]
             let surf_start = cap.surface_start.min(self.surfaces.len());
             let shader_start = cap.shader_start.min(self.paint.element_shaders.len());
             let mask_start = cap.mask_start.min(self.paint.layer_masks.len());
+            #[cfg(feature = "media")]
             for surf in &mut self.surfaces[surf_start..] {
                 surf.rect[0] += dx_px;
                 surf.rect[1] += dy_px;
@@ -203,13 +440,37 @@ impl RuntimeCore {
                     eff_clip_px,
                 );
             }
-            for sh in &mut self.paint.element_shaders[shader_start..] {
-                sh.element_rect[0] += dx_px;
-                sh.element_rect[1] += dy_px;
-            }
-            for mask in &mut self.paint.layer_masks[mask_start..] {
-                mask.box_rect[0] += dx_px;
-                mask.box_rect[1] += dy_px;
+            if dx_px != 0.0 || dy_px != 0.0 {
+                macro_rules! shift_draws {
+                    ($draws:expr) => {
+                        for d in $draws {
+                            d.translate(dx_px, dy_px);
+                            if let Some(m) = self.instances.get_mut(d.layer_instance as usize) {
+                                m.uv = crate::render::pack_u64_f32(d.state_hash);
+                            }
+                        }
+                    };
+                }
+                shift_draws!(&mut self.paint.element_shaders[shader_start..]);
+                shift_draws!(&mut self.paint.layer_masks[mask_start..]);
+                shift_draws!(
+                    self.paint
+                        .layer_motion_blurs
+                        .iter_mut()
+                        .filter(|mb| mb.layer_instance as usize >= inst_start)
+                );
+                shift_draws!(
+                    self.paint
+                        .layer_scroll_fade_blurs
+                        .iter_mut()
+                        .filter(|sfb| sfb.layer_instance as usize >= inst_start)
+                );
+                shift_draws!(
+                    self.paint
+                        .layer_drop_shadows
+                        .iter_mut()
+                        .filter(|ds| ds.layer_instance as usize >= inst_start)
+                );
             }
             let isolate_opacity = (pose.opacity < 1.0 - 1e-4 || pose.force_isolated)
                 && (self.instances.len() > inst_start || self.surfaces.len() > cap.surface_start);
@@ -233,11 +494,13 @@ impl RuntimeCore {
                 );
                 self.instances.insert(inst_start, begin);
                 self.instances.push(Instance::end_layer());
+                self.paint.shift_selection_rect_indices_from(inst_start, 1);
                 if self.track_marks && self.marks.len() >= inst_start {
                     let root_mark = self.marks.get(inst_start).copied().unwrap_or(0);
                     self.marks.insert(inst_start, root_mark);
                     self.marks.push(root_mark);
                 }
+                #[cfg(feature = "media")]
                 for surf in &mut self.surfaces[surf_start..] {
                     surf.before_instance = surf.before_instance.saturating_add(1);
                 }
@@ -246,6 +509,29 @@ impl RuntimeCore {
                 }
                 for mask in &mut self.paint.layer_masks[mask_start..] {
                     mask.layer_instance = mask.layer_instance.saturating_add(1);
+                }
+                for mb in &mut self.paint.layer_motion_blurs {
+                    if mb.layer_instance as usize >= inst_start {
+                        mb.layer_instance = mb.layer_instance.saturating_add(1);
+                    }
+                }
+                for sfb in &mut self.paint.layer_scroll_fade_blurs {
+                    let prev_hash = sfb.state_hash;
+                    let shifted = sfb.layer_instance >= inst_start as u32;
+                    sfb.shift_instances_from(inst_start as u32, 1);
+                    if (shifted || sfb.state_hash != prev_hash)
+                        && let Some(m) = self.instances.get_mut(sfb.layer_instance as usize)
+                    {
+                        m.uv = crate::render::pack_u64_f32(sfb.state_hash);
+                    }
+                }
+                for ds in &mut self.paint.layer_drop_shadows {
+                    ds.shift_instances_from(inst_start as u32, 1);
+                }
+                for bf in &mut self.paint.backdrop_filters {
+                    if bf.instance as usize >= inst_start {
+                        bf.instance = bf.instance.saturating_add(1);
+                    }
                 }
             }
             // Shift & re-clip all standard hit lists inside the fallback subtree.
@@ -263,14 +549,25 @@ impl RuntimeCore {
             retain_shifted_rects(&mut self.hit.overlay_hits, cap.overlay_start, shift_clip);
             if dx_pt_snapped != 0.0 || dy_pt_snapped != 0.0 {
                 let n_nodes = self.tree.nodes.len();
-                for j in cap.node_index..n_nodes {
+                let start_j =
+                    if cap.fixed_viewport_box && pose.translation == rune_motion::Vec2::ZERO {
+                        cap.node_index + 1
+                    } else {
+                        cap.node_index
+                    };
+                let mut drawn_changed = false;
+                for j in start_j..n_nodes {
                     if j > cap.node_index && !self.is_descendant_of(j, cap.node_index) {
                         break;
                     }
                     if let Some(d) = self.paint.drawn.get_mut(j) {
                         d[0] += dx_pt_snapped;
                         d[1] += dy_pt_snapped;
+                        drawn_changed = true;
                     }
+                }
+                if drawn_changed {
+                    self.paint.bump_drawn_gen();
                 }
             }
             self.hit.invalidate_grids();
@@ -437,4 +734,55 @@ fn retain_shifted_rects(
         }
     }
     vec.truncate(write);
+}
+
+/// Shifts a `LayerScrollFadeBlurDraw` and its half-open `[start, end)` sticky `exempt_ranges`
+/// across retained splices, preserving exclusive-end semantics (`z_slot < r.end`) so a retained
+/// layer spliced immediately after an exempt range is never absorbed into it.
+pub(super) fn shift_scroll_fade_blur_for_splice(
+    sfb: &mut crate::render::LayerScrollFadeBlurDraw,
+    shifts: &rune_present::composite::CompositeShifts,
+    instances: &mut [Instance],
+) {
+    sfb.layer_instance = shifts.offset_for(sfb.layer_instance);
+    for r in &mut sfb.exempt_ranges {
+        if r.start < r.end {
+            r.start = shifts.offset_for(r.start);
+            r.end = shifts.offset_for(r.end - 1).saturating_add(1);
+        } else {
+            r.start = shifts.offset_for(r.start);
+            r.end = r.start;
+        }
+    }
+    sfb.refresh_hash();
+    if let Some(m) = instances.get_mut(sfb.layer_instance as usize) {
+        m.uv = crate::render::pack_u64_f32(sfb.state_hash);
+    }
+}
+
+/// Applies deterministic `z_slot` splice offsets from `bridge.base_*_offsets` so repeated
+/// presenter-only re-composites never double-add shifts and videos emitted immediately before a
+/// retained layer (`surface_idx < surface_slot`) stay behind it.
+pub(super) fn apply_composite_shifts(
+    bridge: &crate::present::PresentBridge,
+    surfaces: &mut [crate::render::PaintSurfaceDraw],
+    shaders: &mut [crate::render::ElementShaderDraw],
+    masks: &mut [crate::render::LayerMaskDraw],
+) {
+    #[cfg(feature = "media")]
+    for (idx, (surface, &base)) in surfaces
+        .iter_mut()
+        .zip(&bridge.base_surface_offsets)
+        .enumerate()
+    {
+        surface.before_instance = bridge.shifts.surface_offset_for(idx, base);
+    }
+    #[cfg(not(feature = "media"))]
+    let _ = surfaces;
+    for (shader, &base) in shaders.iter_mut().zip(&bridge.base_shader_offsets) {
+        shader.layer_instance = bridge.shifts.offset_for(base);
+    }
+    for (mask, &base) in masks.iter_mut().zip(&bridge.base_mask_offsets) {
+        mask.layer_instance = bridge.shifts.offset_for(base);
+    }
 }

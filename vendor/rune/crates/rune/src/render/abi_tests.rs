@@ -242,14 +242,18 @@ fn old_layer_bounds(i: &Instance) -> [f32; 4] {
 #[test]
 fn instance_bounds_contain_exact_drawn_pixels_across_all_kinds() {
     let (w, h) = (256i32, 256i32);
-    let mut atlas = crate::text::Atlas::new();
-    atlas.data.resize((crate::text::ATLAS_SIZE * crate::text::ATLAS_SIZE) as usize, 0);
-    // Put a solid 16×16 glyph mask at (0, 0) on page 0 so CPU rasterization paints every glyph pixel.
-    for y in 0..16usize {
-        for x in 0..16usize {
-            atlas.data[y * crate::text::ATLAS_SIZE as usize + x] = 255;
+    #[cfg(feature = "cpu-boot")]
+    let atlas = {
+        let mut atlas = crate::text::Atlas::new();
+        atlas.data.resize((crate::text::ATLAS_SIZE * crate::text::ATLAS_SIZE) as usize, 0);
+        // Put a solid 16×16 glyph mask at (0, 0) on page 0 so CPU rasterization paints every glyph pixel.
+        for y in 0..16usize {
+            for x in 0..16usize {
+                atlas.data[y * crate::text::ATLAS_SIZE as usize + x] = 255;
+            }
         }
-    }
+        atlas
+    };
     let mut images = crate::pixels::ImageAtlas::default();
     let px = crate::Pixels::new();
     px.set(16, 16, vec![255u8; 16 * 16 * 4]);
@@ -320,7 +324,9 @@ fn instance_bounds_contain_exact_drawn_pixels_across_all_kinds() {
         assert_eq!(cpu_boot::bin::pixel_bounds(inst, w, h), pb, "{name}: bin::pixel_bounds delegates to Instance::pixel_bounds");
 
         // Ground truth from actual CPU rasterized pixels.
+        #[cfg(feature = "cpu-boot")]
         let mut painted_box = [0i32; 4];
+        #[cfg(feature = "cpu-boot")]
         if *paintable {
             let mut buf = vec![0u8; (w * h * 4) as usize];
             let scene = cpu_boot::Scene::new(std::slice::from_ref(inst), &atlas, &images, (w as u32, h as u32), [0.0; 4]);
@@ -343,6 +349,8 @@ fn instance_bounds_contain_exact_drawn_pixels_across_all_kinds() {
             }
             assert!(contains(pb, painted_box), "{name}: pixel_bounds {pb:?} missed CPU-painted pixels {painted_box:?}");
         }
+        #[cfg(not(feature = "cpu-boot"))]
+        let _ = paintable;
 
         // Layer bounds (non-scope records only, as `prepare_layers` calls it).
         if !matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) {
@@ -370,21 +378,24 @@ fn instance_bounds_contain_exact_drawn_pixels_across_all_kinds() {
                 _ => exact_vs,
             };
             assert!(contains(lb_px, target_exact), "{name}: layer_bounds {lb_px:?} missed exact {target_exact:?}");
-            assert!(contains(lb_px, painted_box), "{name}: layer_bounds {lb_px:?} missed CPU-painted {painted_box:?}");
+            #[cfg(feature = "cpu-boot")]
+            {
+                assert!(contains(lb_px, painted_box), "{name}: layer_bounds {lb_px:?} missed CPU-painted {painted_box:?}");
 
-            // CPU boot's layer planner (`cpu_boot::bin::plan_layers`) must agree with
-            // `Instance::layer_bounds` and contain every exact and painted pixel.
-            let seed = [lb[0], lb[1], 0.0, 0.0];
-            let stream = [
-                Instance::begin_layer(seed, NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
-                *inst,
-                Instance::end_layer(),
-            ];
-            let (plans, _) = cpu_boot::bin::plan_layers(&stream, (w as u32, h as u32));
-            assert_eq!(plans.len(), 1, "{name}: one planned layer");
-            assert_eq!(plans[0].bounds, lb_px, "{name}: cpu_boot plan_layers bounds match Instance::layer_bounds");
-            assert!(contains(plans[0].bounds, target_exact), "{name}: cpu_boot plan_layers {:?} missed exact {target_exact:?}", plans[0].bounds);
-            assert!(contains(plans[0].bounds, painted_box), "{name}: cpu_boot plan_layers {:?} missed CPU-painted {painted_box:?}", plans[0].bounds);
+                // CPU boot's layer planner (`cpu_boot::bin::plan_layers`) must agree with
+                // `Instance::layer_bounds` and contain every exact and painted pixel.
+                let seed = [lb[0], lb[1], 0.0, 0.0];
+                let stream = [
+                    Instance::begin_layer(seed, NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+                    *inst,
+                    Instance::end_layer(),
+                ];
+                let (plans, _) = cpu_boot::bin::plan_layers(&stream, (w as u32, h as u32));
+                assert_eq!(plans.len(), 1, "{name}: one planned layer");
+                assert_eq!(plans[0].bounds, lb_px, "{name}: cpu_boot plan_layers bounds match Instance::layer_bounds");
+                assert!(contains(plans[0].bounds, target_exact), "{name}: cpu_boot plan_layers {:?} missed exact {target_exact:?}", plans[0].bounds);
+                assert!(contains(plans[0].bounds, painted_box), "{name}: cpu_boot plan_layers {:?} missed CPU-painted {painted_box:?}", plans[0].bounds);
+            }
 
             let old_lb = old_layer_bounds(inst);
             let old_px = [
@@ -404,14 +415,17 @@ fn instance_bounds_contain_exact_drawn_pixels_across_all_kinds() {
     assert!(tighter_layer_sites.contains(&"shadow_banded"), "expected tighter layer bounds on banded shadow: {tighter_layer_sites:?}");
 
     // A clipped-away child inside an isolated layer must not pull `plan_layers` bounds outward.
-    let clipped_away = Instance { clip: [200.0, 200.0, 220.0, 220.0], ..base(Kind::Rect, [10.0, 10.0, 20.0, 20.0]) };
-    let stream = [
-        Instance::begin_layer([100.0, 100.0, 20.0, 20.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
-        clipped_away,
-        Instance::end_layer(),
-    ];
-    let (plans, _) = cpu_boot::bin::plan_layers(&stream, (w as u32, h as u32));
-    assert_eq!(plans[0].bounds, [100, 100, 120, 120], "clipped-away child must not bloat layer bounds");
+    #[cfg(feature = "cpu-boot")]
+    {
+        let clipped_away = Instance { clip: [200.0, 200.0, 220.0, 220.0], ..base(Kind::Rect, [10.0, 10.0, 20.0, 20.0]) };
+        let stream = [
+            Instance::begin_layer([100.0, 100.0, 20.0, 20.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+            clipped_away,
+            Instance::end_layer(),
+        ];
+        let (plans, _) = cpu_boot::bin::plan_layers(&stream, (w as u32, h as u32));
+        assert_eq!(plans[0].bounds, [100, 100, 120, 120], "clipped-away child must not bloat layer bounds");
+    }
 }
 
 #[test]
@@ -491,6 +505,7 @@ fn from_f32_and_bounds_handle_edge_floats_and_nans() {
         }
         let first = |v: f32| (v - 0.5).ceil();
         let c = i.clip;
+        if !(c[2] > c[0] && c[3] > c[1]) { return [0; 4]; }
         let px0 = first(x0).max((c[0] - 0.5).floor()).max(0.0);
         let py0 = first(y0).max((c[1] - 0.5).floor()).max(0.0);
         let px1 = first(x1).min((c[2] + 0.5).ceil()).min(w as f32);
@@ -534,16 +549,17 @@ fn pipeline_runs_matches_reference_across_valid_unknown_and_out_of_bounds_spans(
         out
     };
     let kinds = [
-        RunKind::Rect, RunKind::RectLarge, RunKind::AtlasGlyph, RunKind::OutlineGlyph, RunKind::LcdGlyph,
-        RunKind::Unknown, RunKind::Shadow, RunKind::Other, RunKind::Rect, RunKind::Unknown,
+        RunKind::Rect, RunKind::RectLarge, RunKind::RectFast, RunKind::RectOpaqueFlatLarge,
+        RunKind::AtlasGlyph, RunKind::OutlineGlyph, RunKind::LcdGlyph, RunKind::Triangle,
+        RunKind::Unknown, RunKind::Shadow, RunKind::Other, RunKind::RectOpaqueFlat, RunKind::Unknown,
     ];
     for lcd in [false, true] {
         for pinned in [
-            [true, true, true, true, true, true, false],
-            [true, true, true, true, true, false, false],
-            [true, true, false, true, false, true, false],
-            [true, false, false, false, false, false, false],
-            [false, false, false, false, false, false, false],
+            [true, true, true, true, true, true, false, true, true, true],
+            [true, true, true, true, true, false, false, false, false, true],
+            [true, true, false, true, false, true, false, true, true, false],
+            [true, false, false, false, false, false, false, false, false, false],
+            [false, false, false, false, false, false, false, false, false, false],
         ] {
             for span in [0..0, 0..1, 0..9, 2..7, 3..6, 7..13, 9..13, 11..11] {
                 let got: Vec<_> = pipeline_runs(&kinds, span.clone(), pinned, lcd).collect();
@@ -794,7 +810,7 @@ fn shader_consts_and_clip_radii_invariants() {
     assert_eq!(sc::IMAGE_FLAG_PREMULTIPLIED, 1);
     assert_eq!(sc::IMAGE_FLAG_TINT, 2);
     assert_eq!(sc::IMAGE_FLAG_NEAREST, 4);
-    assert_eq!(sc::IMAGE_FLAG_DISPLAY_P3, 8);
+    assert_eq!((sc::IMAGE_FLAG_DISPLAY_P3, sc::IMAGE_FLAG_LINEAR, sc::IMAGE_FLAG_BT2020, sc::IMAGE_FLAG_INVERT, sc::IMAGE_FLAG_OPAQUE), (8, 16, 32, 64, 128));
     assert_eq!(sc::IMAGE_WRAP_EXTEND, 2);
     assert_eq!(sc::IMAGE_WRAP_REPEAT, 3);
     assert_eq!(sc::IMAGE_WRAP_MIRROR, 4);
@@ -880,7 +896,7 @@ fn wgsl_generated_constants_match_naga_ir() {
     assert_eq!(eval_bool(&windfoil, const_expr(&windfoil, "OUTLINE_SUBPIXEL")), sc::OUTLINE_SUBPIXEL);
 
     // Every pinned variant (Windfoil and outline-free Classic) and dual-source resolve in Naga.
-    for kind in [variant::PINNED[0], variant::PINNED[1], variant::PINNED[2], Kind::Image.as_u32(), Kind::Layer.as_u32()] {
+    for kind in [variant::PINNED[0], variant::PINNED[1], variant::PINNED[2], Kind::Triangle.as_u32(), Kind::Image.as_u32(), Kind::Layer.as_u32()] {
         let src = variant::pinned_wgsl(kind).expect("pinned_wgsl");
         let m = wgsl::parse_str(&src).expect("parse pinned WGSL");
         assert_eq!(eval_f32(&m, const_expr(&m, "PINNED_KIND")), kind as f32);
@@ -923,7 +939,7 @@ fn wgsl_generated_constants_match_naga_ir() {
     let img_fast = wgsl::parse_str(variant::image_fast_wgsl()).expect("parse image_fast.wgsl");
     check_locs("image_fast", &img_fast, &[
         ("rect", sc::ATTR_RECT_LOC), ("radii", sc::ATTR_RADII_LOC), ("fill", sc::ATTR_FILL_LOC),
-        ("uv", sc::ATTR_UV_LOC), ("clip", sc::ATTR_CLIP_LOC), ("fade", sc::ATTR_FADE_LOC),
+        ("params", sc::ATTR_PARAMS_LOC), ("uv", sc::ATTR_UV_LOC), ("clip", sc::ATTR_CLIP_LOC), ("fade", sc::ATTR_FADE_LOC),
     ]);
 }
 

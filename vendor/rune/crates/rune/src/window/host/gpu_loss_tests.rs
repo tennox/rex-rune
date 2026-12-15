@@ -225,6 +225,7 @@ fn close_request_defer_and_poll_hidden_title_work_while_latched_without_redraw()
         on_open_failed: None,
         on_close: None,
         on_rest: None,
+        on_memory_warning: None,
         on_active_trim: None,
         on_quit: None,
         on_quit_cleanup: None,
@@ -233,7 +234,7 @@ fn close_request_defer_and_poll_hidden_title_work_while_latched_without_redraw()
         on_power: None,
         on_clipboard_change: None,
         on_open_args: None,
-        on_spotlight_open: None, on_services: Default::default(),
+        on_spotlight_open: None, on_share: None, on_services: Default::default(),
         on_window_event: None,
         on_geometry: None,
         on_placement: None,
@@ -597,8 +598,8 @@ mod noop_tests {
             })
         }
         .unwrap();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+        let (device, queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
         (Gpu::from_device(instance, adapter, device, queue), surface)
     }
 

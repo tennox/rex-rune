@@ -146,7 +146,7 @@ fn pixels_only_same_size_update_skips_build_and_updates_cpu_and_gpu_uploads() {
     }
     let page = &rt.core().images.pages[stream_page];
     let off = (stream_slot[1] as usize * page.width as usize + stream_slot[0] as usize) * 4;
-    assert_eq!(&page.data[off..off + 4], &[0, 255, 0, 255]);
+    assert_eq!(&page.data()[off..off + 4], &[0, 255, 0, 255]);
     drain_all_uploads(&mut rt);
 
     // 2. GPU-backed `Pixels::update_rects`: skips full `build()` and uploads ONLY the 4x3 patch.
@@ -258,7 +258,7 @@ fn pixels_only_update_scopes_damage_strictly_to_image_rect_subrects_and_wrap() {
     let mut damage = Damage::default();
     let atlas = GlyphAtlas::of(&rt.core().text.atlas);
     assert!(matches!(
-        damage.plan_with_images_and_whole(None, &prev, size, CLEAR, 1, atlas, true, false, &[]).plan,
+        damage.plan_with_images_and_whole(None, &prev, size, CLEAR, 1, atlas, rt.core().fade_stops(), true, false, &[]).plan,
         Plan::All("no previous frame"),
     ));
 
@@ -278,6 +278,7 @@ fn pixels_only_update_scopes_damage_strictly_to_image_rect_subrects_and_wrap() {
         CLEAR,
         1,
         GlyphAtlas::of(&rt.core().text.atlas),
+        rt.core().fade_stops(),
         true,
         false,
         dirty.as_rects(),
@@ -311,6 +312,7 @@ fn pixels_only_update_scopes_damage_strictly_to_image_rect_subrects_and_wrap() {
         CLEAR,
         1,
         GlyphAtlas::of(&rt.core().text.atlas),
+        rt.core().fade_stops(),
         true,
         false,
         dirty_sub.as_rects(),
@@ -341,6 +343,7 @@ fn pixels_only_update_scopes_damage_strictly_to_image_rect_subrects_and_wrap() {
         CLEAR,
         1,
         GlyphAtlas::of(&rt.core().text.atlas),
+        rt.core().fade_stops(),
         true,
         false,
         dirty_wrap.as_rects(),
@@ -459,7 +462,7 @@ fn pixels_dimension_gamut_clear_or_other_state_dirty_falls_back_to_full_build() 
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().paint_count(), p6 + 1, "concurrent commit must trigger full build");
 
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 
@@ -490,8 +493,8 @@ fn damage_falls_back_whole_when_dirty_image_is_in_cached_turned_or_blurred_layer
     let plan_for = |instances: &[Instance]| -> Plan {
         let mut dmg = Damage::default();
         let atlas = GlyphAtlas::default();
-        assert!(matches!(dmg.plan_with_images_and_whole(None, instances, size, CLEAR, 1, atlas, true, false, &[]).plan, Plan::All(_)));
-        dmg.plan_with_images_and_whole(Some(instances), instances, size, CLEAR, 1, atlas, true, false, &dirty).plan
+        assert!(matches!(dmg.plan_with_images_and_whole(None, instances, size, CLEAR, 1, atlas, [0.0; 2], true, false, &[]).plan, Plan::All(_)));
+        dmg.plan_with_images_and_whole(Some(instances), instances, size, CLEAR, 1, atlas, [0.0; 2], true, false, &dirty).plan
     };
 
     // 1. Inside cached `Kind::Layer` (`params[3] == 1.0`) -> whole frame (`Plan::All("image")`).

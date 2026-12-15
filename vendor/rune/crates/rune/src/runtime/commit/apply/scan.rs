@@ -27,6 +27,11 @@ pub(in crate::runtime) struct TreeScanSummary {
     pub(super) virtual_list: Vec<usize>,
     /// Indices where `scale_track()` is true after `apply`'s main diff loop.
     pub(super) scale_track: Vec<usize>,
+    /// Indices that can still animate during an `instant` commit (`enter_in_instant`,
+    /// `vis.reflow_motion`, or horizontal animated streaming rows), gating `unseen_before_and_after`.
+    pub(super) instant_animated: Vec<usize>,
+    /// Indices where `!n.in_flow() && n.key.is_none()` (superset of unkeyed `Position::Absolute`).
+    pub(super) unkeyed_out_of_flow: Vec<usize>,
     /// Sparse node flags, `InputIndices`, `versioned_shape_nodes`, `fade_stops`, and `return_to`
     /// for `0..present_len`, carried across `memo_reused` spans.
     pub(in crate::runtime) flags: super::super::prune::FlagSummary,
@@ -47,6 +52,8 @@ impl TreeScanSummary {
         self.reveal_text.clear();
         self.virtual_list.clear();
         self.scale_track.clear();
+        self.instant_animated.clear();
+        self.unkeyed_out_of_flow.clear();
         self.flags.clear();
         self.node_lists.clear();
     }
@@ -84,7 +91,7 @@ impl TreeScanSummary {
     }
 
     #[inline]
-    pub(super) fn mark_valid(&mut self, nodes_gen: u64, present_len: usize, total_len: usize, nodes_ptr: usize) {
+    pub(in crate::runtime) fn mark_valid(&mut self, nodes_gen: u64, present_len: usize, total_len: usize, nodes_ptr: usize) {
         self.valid = true;
         self.ready_for_apply = false;
         self.nodes_gen = nodes_gen;
@@ -131,6 +138,8 @@ impl TreeScanSummary {
             &mut self.reveal_text,
             &mut self.virtual_list,
             &mut self.scale_track,
+            &mut self.instant_animated,
+            &mut self.unkeyed_out_of_flow,
         ] {
             shrink_vec(v, 16);
         }
@@ -151,6 +160,8 @@ impl TreeScanSummary {
             &mut self.reveal_text,
             &mut self.virtual_list,
             &mut self.scale_track,
+            &mut self.instant_animated,
+            &mut self.unkeyed_out_of_flow,
         ] {
             shrink_clear(v, 16);
         }
@@ -169,6 +180,8 @@ impl TreeScanSummary {
             &self.reveal_text,
             &self.virtual_list,
             &self.scale_track,
+            &self.instant_animated,
+            &self.unkeyed_out_of_flow,
         ]
         .into_iter()
         .map(|v| v.capacity() * size_of::<usize>())
@@ -179,6 +192,7 @@ impl TreeScanSummary {
 
     #[inline]
     fn record_node(&mut self, i: usize, n: &Node) {
+        let mut instant_anim = n.in_row() == RowLayout::Horizontal && n.animated_changes();
         if let Some(c) = n.cold.get() {
             if c.scroll.is_some() {
                 self.scroll.push(i);
@@ -189,14 +203,25 @@ impl TreeScanSummary {
             if c.time_scale != 1.0 {
                 self.time_scale.push(i);
             }
-            if let Some(r) = c.rare.get()
-                && (r.matched.is_some() || r.looping.is_some())
-            {
-                self.matched_or_loop.push(i);
+            if let Some(r) = c.rare.get() {
+                if r.matched.is_some() || r.looping.is_some() {
+                    self.matched_or_loop.push(i);
+                }
+                if r.enter_in_instant {
+                    instant_anim = true;
+                }
             }
         }
-        if n.vis.cold.get().is_some_and(|c| c.hold_landing) {
-            self.hold_landing.push(i);
+        if let Some(vr) = n.vis.cold.get().and_then(|vc| vc.rare.get()) {
+            if vr.hold_landing {
+                self.hold_landing.push(i);
+            }
+            if vr.reflow_motion {
+                instant_anim = true;
+            }
+        }
+        if instant_anim {
+            self.instant_animated.push(i);
         }
         if is_revealed_node(n) {
             self.revealed.push(i);
@@ -206,6 +231,9 @@ impl TreeScanSummary {
         }
         if n.virtual_list() {
             self.virtual_list.push(i);
+        }
+        if !n.in_flow() && n.key.is_none() {
+            self.unkeyed_out_of_flow.push(i);
         }
         self.flags.record_node(i, n);
         self.node_lists.push_node(i, n);
@@ -324,6 +352,8 @@ pub(super) fn scan_new_tree(
         carry_range(&prev.revealed, span.old_start, old_end, r, &mut next.revealed);
         carry_range(&prev.matched_or_loop, span.old_start, old_end, r, &mut next.matched_or_loop);
         carry_range(&prev.reveal_text, span.old_start, old_end, r, &mut next.reveal_text);
+        carry_range(&prev.instant_animated, span.old_start, old_end, r, &mut next.instant_animated);
+        carry_range(&prev.unkeyed_out_of_flow, span.old_start, old_end, r, &mut next.unkeyed_out_of_flow);
         let span_has_virtual_list = carry_range(&prev.virtual_list, span.old_start, old_end, r, &mut next.virtual_list);
         let root_non_preorder = nodes[r].parent().is_some_and(|p| p >= r);
         next.flags.carry_range(&prev.flags, span.old_start, old_end, r, root_non_preorder);
@@ -400,7 +430,7 @@ pub(super) fn any_landing_hold_changing(
         !n.has_live_rect()
             && scene.get(n.id, prop::FRAME).is_some_and(|drawn| {
                 let was = scene.store().target(n.id, prop::FRAME).unwrap_or(drawn);
-                !((was.w - n.local.w).abs() < 0.5)
+                (was.w - n.local.w).abs().partial_cmp(&0.5) != Some(std::cmp::Ordering::Less)
             })
     })
 }
@@ -422,16 +452,31 @@ pub(super) fn sync_scroll_viewports(
             mode: if sp.stick_bottom { ScrollMode::following() } else { ScrollMode::rest() },
             ..ScrollState::default()
         });
-        e.x.flow = n.flow;
+        e.x.flow = n.flow();
+        if n.hidden() {
+            e.halt();
+            e.spring = None;
+            e.x.motion = XMotion::Rest;
+            e.clear_fling_axis(0);
+            e.clear_fling_axis(1);
+            e.still();
+            continue;
+        }
         if concealed.get(i).copied().unwrap_or(false) {
             e.offset = 0.0;
             e.halt();
             e.max = 0.0;
             e.held = false;
+            e.clear_fling_axis(0);
+            e.clear_fling_axis(1);
             e.still();
             let _ = e.snap_phase.step(SnapEvent::Concealed);
             e.slack = scroll_bottom::Slack::landed(viewport);
             e.x = AxisScroll::default();
+            e.prev_layout_overflow = None;
+            e.paint_drawn_y = 0.0;
+            e.paint_exact_y = 0.0;
+            e.paint_scroll_idx = None;
         }
         if !sp.stick_bottom {
             e.unpin();
@@ -445,9 +490,10 @@ pub(super) fn sync_scroll_viewports(
                 .take_while(|m| m.parent() >= Some(i))
                 .find(|m| m.parent() == Some(i) && m.cold.get().is_some_and(|c| c.growth.is_some()))
                 .is_some_and(|m| m.instant_changes());
-        // A window resize, a settle or an instant change lands the slack: the rows go
-        // straight to the bottom, not on a glide a moment later.
-        if tx.commit.lands() || tx.commit == Commit::Instant || instant_slack || e.slack.window != viewport {
+        // A window resize, a settle or an explicit instant change lands the slack: the rows go
+        // straight to the bottom, not on a glide a moment later. Internal bookkeeping instant
+        // passes (`preserve_scroll_slack`) leave active slack untouched.
+        if tx.commit.lands() || (tx.commit == Commit::Instant && !tx.preserve_scroll_slack) || instant_slack || e.slack.window != viewport {
             e.slack = scroll_bottom::Slack::landed(viewport);
         }
         if tx.follow_edge && sp.stick_bottom && !tx.commit.snaps() && !instant_slack {
@@ -551,18 +597,25 @@ pub(super) fn retire_virtual_culled(
     scene: &mut Scene,
     grows: &mut HashMap<NodeId, GrowTrack>,
     culled_scratch: &mut Vec<bool>,
+    mut landed: Option<&mut crate::runtime::motion::landed::Landed>,
 ) {
     culled_scratch.clear();
     culled_scratch.resize(old_nodes.len(), false);
     for (i, n) in old_nodes.iter().enumerate() {
         if virtual_culled.contains(n.path.as_str()) || n.parent().is_some_and(|p| culled_scratch[p]) {
             culled_scratch[i] = true;
+            if let Some(l) = landed.as_mut() {
+                l.note_gone(n.path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
+            }
             scene.unmount(n.id);
             grows.remove(&n.id);
         }
     }
     for path in virtual_culled {
         if let Some(id) = path_ids.get(path.as_str()) {
+            if let Some(l) = landed.as_mut() {
+                l.note_gone(path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
+            }
             scene.unmount(*id);
             grows.remove(id);
         }
@@ -600,6 +653,37 @@ pub(super) fn detect_concealing(
     }
     mark_ancestors(nodes, concealed);
     concealed.iter().any(|&hidden| hidden)
+}
+
+/// A new row has no old frame to spring from. If it shares a moving edge with
+/// the preceding row, start both its vertical edges at that same displacement
+/// and speed. Otherwise it mounts inside text still wrapping at the old width.
+pub(super) fn join_reflow_edge(nodes: &[Node], i: usize, scene: &mut Scene) {
+    let row = &nodes[i];
+    let Some(parent) = row.parent() else { return };
+    if i == parent + 1 { return; }
+    // Preorder: the previous node is the preceding sibling's last descendant.
+    let mut j = i - 1;
+    while let Some(p) = nodes[j].parent().filter(|&p| p > parent) {
+        j = p;
+    }
+    let prev = &nodes[j];
+    if !prev.in_flow() || !prev.vis.reflow_motion || prev.frame_motion != row.frame_motion
+        || (prev.local.bottom() - row.local.y).abs() > 1e-3
+        || !scene.store().is_animating(prev.id, prop::FRAME)
+    {
+        return;
+    }
+    let Some(&anim) = row.frame_motion.as_deref() else { return };
+    // A separator may itself have joined this edge earlier in this commit,
+    // before the first tick publishes its inherited velocity.
+    let Some(frame) = scene.store().sample(prev.id, prop::FRAME) else { return };
+    let dy = frame.bottom() - prev.local.bottom();
+    let vy = scene.store().sample_velocity(prev.id, prop::FRAME).map_or(0.0, |v| v.bottom());
+    if dy == 0.0 && vy == 0.0 { return; }
+    scene.set(row.id, prop::FRAME, MRect { y: row.local.y + dy, ..row.local });
+    scene.animate_with_velocity(row.id, prop::FRAME, row.local, MRect { y: vy, ..MRect::ZERO }, anim);
+    scene.store_mut().mark_reflow(row.id, prop::FRAME);
 }
 
 /// Marks children that ride their parent's anchored vertical edge in a bottom/centre-anchored
@@ -648,23 +732,29 @@ pub(super) fn sync_fit_ride(
         scene.translate_root_y(root.id, fit_shift);
     }
 }
-/// Carries versioned shape builders' last-painted revisions across rebuilt nodes.
+/// Carry paint revisions and retire abandoned morphs on the old versioned shapes only.
 pub(super) fn carry_versioned_shapes(
     versioned_shape_nodes: &[usize],
     old_nodes: &[Node],
     nodes: &[Node],
     node_index: &NodeIndex,
+    scene: &mut Scene,
+    paint: &mut crate::runtime::paint_state::PaintState,
 ) {
-    if versioned_shape_nodes.is_empty() {
-        return;
-    }
     for &old_i in versioned_shape_nodes {
-        if let Some(old) = old_nodes.get(old_i)
-            && let Some(old_sb) = old.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
-            && let Some(&new_i) = node_index.get(&old.id)
-            && let Some(new_sb) = nodes[new_i].vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
-        {
-            new_sb.carry_last_painted_from(old_sb);
+        let Some(old) = old_nodes.get(old_i) else { continue };
+        let Some(old_sb) = old.vis.shape_builder.as_ref() else { continue };
+        // Exiting nodes still paint their link. Only a surviving node can drop it here.
+        let Some(&new_i) = node_index.get(&old.id) else { continue };
+        let new_sb = nodes[new_i].vis.shape_builder.as_ref();
+        if old_sb.link().is_some() && new_sb.is_none_or(|b| b.link().is_none()) {
+            scene.store_mut().remove(old.id, P_SHAPE_MIX);
+        }
+        if let Some(new_sb) = new_sb && new_sb.carry_last_painted_from(old_sb) {
+            let local = paint.fast.carry_painted_rev_epoch(old.id, old.epoch, nodes[new_i].epoch);
+            if std::rc::Rc::strong_count(new_sb) == 1 {
+                new_sb.sync_carried_painted_rev(local);
+            }
         }
     }
 }

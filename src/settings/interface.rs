@@ -38,13 +38,92 @@ pub enum CloseConfirm {
     Always,
 }
 
+/// How long Rex holds a closed pane, tab or session, its programs still running, for Undo
+/// close. Off ends them at once. A value this version doesn't know reads as one minute, the
+/// hold every server gave before the limit could be chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UndoClose {
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "30s")]
+    Seconds30,
+    #[serde(rename = "2m")]
+    Minutes2,
+    #[serde(rename = "5m")]
+    Minutes5,
+    #[default]
+    #[serde(rename = "1m", other)]
+    Minute,
+}
+
+impl UndoClose {
+    /// In the order the control lists them.
+    pub const ALL: [UndoClose; 5] = [
+        UndoClose::Off,
+        UndoClose::Seconds30,
+        UndoClose::Minute,
+        UndoClose::Minutes2,
+        UndoClose::Minutes5,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            UndoClose::Off => "Off",
+            UndoClose::Seconds30 => "30 seconds",
+            UndoClose::Minute => "1 minute",
+            UndoClose::Minutes2 => "2 minutes",
+            UndoClose::Minutes5 => "5 minutes",
+        }
+    }
+    /// The hold in seconds; 0 is none.
+    pub fn secs(self) -> u32 {
+        match self {
+            UndoClose::Off => 0,
+            UndoClose::Seconds30 => 30,
+            UndoClose::Minute => 60,
+            UndoClose::Minutes2 => 120,
+            UndoClose::Minutes5 => 300,
+        }
+    }
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Default window and terminal background opacity (`1.0` = opaque).
+pub const DEFAULT_BACKGROUND_OPACITY: f32 = 1.0;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InterfaceConfig {
     pub toolbar: ToolbarBehavior,
+    /// Round the corners of a floating window where Rex draws its own frame (Linux).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rounded_window_corners: bool,
+    /// Omit app buttons from the toolbar while keeping tabs and status.
+    #[serde(
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "lenient_bool"
+    )]
+    pub hide_toolbar_buttons: bool,
+    /// Window and terminal background opacity (`0.0..=1.0`, default `1.0` = opaque).
+    #[serde(
+        default = "default_background_opacity",
+        skip_serializing_if = "is_opaque",
+        deserialize_with = "deserialize_background_opacity"
+    )]
+    pub background_opacity: f32,
+    /// Apply `background_opacity` to terminal cells with explicit background colours too.
+    #[serde(
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "lenient_bool"
+    )]
+    pub background_opacity_cells: bool,
     /// When closing a tab, pane or session asks first.
     #[serde(skip_serializing_if = "CloseConfirm::is_default")]
     pub close_confirm: CloseConfirm,
+    /// The Undo Close time limit.
+    #[serde(skip_serializing_if = "UndoClose::is_default")]
+    pub undo_close: UndoClose,
     /// Share spare toolbar tab-track width; sidebar rows keep their existing layout.
     pub tabs_fill_available_space: bool,
     /// Prefix each tab with its position, the number `client.tab.goto` takes.
@@ -72,6 +151,35 @@ pub struct InterfaceConfig {
     pub focus_follows_mouse: bool,
 }
 
+fn lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(d)? == serde_json::Value::Bool(true))
+}
+
+fn default_background_opacity() -> f32 {
+    DEFAULT_BACKGROUND_OPACITY
+}
+
+fn is_opaque(value: &f32) -> bool {
+    normalize_background_opacity(*value) >= DEFAULT_BACKGROUND_OPACITY
+}
+
+fn deserialize_background_opacity<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value
+        .as_f64()
+        .map(|v| normalize_background_opacity(v as f32))
+        .unwrap_or(DEFAULT_BACKGROUND_OPACITY))
+}
+
+/// Clamp `opacity` into `[0.0, 1.0]`, replacing non-finite values with opaque `1.0`.
+pub fn normalize_background_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_BACKGROUND_OPACITY
+    }
+}
+
 impl CloseConfirm {
     fn is_default(&self) -> bool {
         *self == Self::default()
@@ -82,7 +190,12 @@ impl Default for InterfaceConfig {
     fn default() -> Self {
         Self {
             toolbar: ToolbarBehavior::default(),
+            rounded_window_corners: false,
+            hide_toolbar_buttons: false,
+            background_opacity: DEFAULT_BACKGROUND_OPACITY,
+            background_opacity_cells: false,
             close_confirm: CloseConfirm::default(),
+            undo_close: UndoClose::default(),
             tabs_fill_available_space: false,
             tab_numbers: false,
             tab_icon_count: 1,
@@ -101,6 +214,7 @@ impl InterfaceConfig {
     pub const MAX_TAB_ICONS: u8 = 5;
 
     pub(super) fn normalize(&mut self) {
+        self.background_opacity = normalize_background_opacity(self.background_opacity);
         self.tab_icon_count = self.tab_icon_count.min(Self::MAX_TAB_ICONS);
         self.pane_padding_vertical = self
             .pane_padding_vertical
@@ -154,6 +268,20 @@ mod tests {
         ] {
             let settings: Settings = serde_json::from_value(value).unwrap();
             assert_eq!(settings.interface.toolbar, ToolbarBehavior::Always);
+        }
+    }
+
+    #[test]
+    fn hide_toolbar_buttons_requires_an_explicit_true() {
+        for (interface, hidden) in [
+            (json!({}), false),
+            (json!({"hide_toolbar_buttons": false}), false),
+            (json!({"hide_toolbar_buttons": "future_mode"}), false),
+            (json!({"hide_toolbar_buttons": true}), true),
+        ] {
+            let settings: Settings =
+                serde_json::from_value(json!({"interface": interface})).unwrap();
+            assert_eq!(settings.interface.hide_toolbar_buttons, hidden);
         }
     }
 
@@ -461,6 +589,66 @@ mod tests {
                 serde_json::to_value(&settings).unwrap()["interface"]["toolbar"],
                 word
             );
+        }
+    }
+
+    #[test]
+    fn background_opacity_defaults_bounds_invalid_and_disk_roundtrip() {
+        for value in [
+            json!({}),
+            json!({"interface": {}}),
+            json!({"interface": {"background_opacity": "invalid"}}),
+            json!({"interface": {"background_opacity": null}}),
+            json!({"interface": {"background_opacity": true}}),
+            json!({"interface": {"background_opacity_cells": "yes"}}),
+        ] {
+            let settings: Settings = serde_json::from_value(value).unwrap();
+            assert_eq!(settings.interface.background_opacity, 1.0);
+            assert!(!settings.interface.background_opacity_cells);
+        }
+
+        // Default opaque values are omitted from workspace.json.
+        let encoded = serde_json::to_value(Settings::default()).unwrap();
+        assert!(encoded["interface"].get("background_opacity").is_none());
+        assert!(
+            encoded["interface"]
+                .get("background_opacity_cells")
+                .is_none()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rex-opacity.json");
+        for (raw, expected, serialized) in [
+            (-0.5_f32, 0.0_f32, true),
+            (0.0, 0.0, true),
+            (0.85, 0.85, true),
+            (1.0, 1.0, false),
+            (1.5, 1.0, false),
+            (f32::NAN, 1.0, false),
+            (f32::INFINITY, 1.0, false),
+        ] {
+            let mut settings = Settings::default();
+            settings.interface.background_opacity = raw;
+            settings.interface.background_opacity_cells = serialized;
+            settings.save(&path).unwrap();
+            let disk: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                disk["interface"].get("background_opacity").is_some(),
+                serialized,
+                "raw={raw}"
+            );
+            assert_eq!(
+                disk["interface"].get("background_opacity_cells").is_some(),
+                serialized,
+                "raw={raw}"
+            );
+            let loaded = Settings::load(&path).unwrap();
+            assert!(
+                (loaded.interface.background_opacity - expected).abs() < 1e-6,
+                "raw={raw}"
+            );
+            assert_eq!(loaded.interface.background_opacity_cells, serialized);
         }
     }
 }

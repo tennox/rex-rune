@@ -160,10 +160,66 @@ fn mouse_back_and_forward_revisit_tabs_without_branching_history() {
 }
 
 #[test]
+fn ctrl_tab_skips_settle_only_for_an_open_attachment_on_the_destination_host() {
+    let (seed, _) = tabbed_workspace("split");
+    for (attached, background, immediate) in [
+        (true, false, true),
+        (false, false, false),
+        (false, true, false),
+        (true, true, false),
+    ] {
+        // Identical ids on two hosts. The source's attachment says nothing about the target.
+        let mut ws = workspace_hosts(2);
+        for host in &mut ws.hosts {
+            host.model = seed.hosts[0].model.clone();
+        }
+        ws.hosts[0].model.attached.insert("s".into());
+        let target = &mut ws.hosts[1].model;
+        if attached {
+            target.attached.insert("s".into());
+        }
+        if background {
+            target.background_views.insert("s".into());
+        }
+        let _source = capture_host(&mut ws, 0);
+        let destination = capture_host(&mut ws, 1);
+        let mut rt = runtime(ws);
+        cycle(&mut rt, false);
+        let pending = rt.state.navigation.pending.as_ref().unwrap();
+        assert_eq!(pending.visit.host, rt.state.hosts[1].id);
+        assert_eq!(pending.dispatch_at.is_none(), immediate);
+        assert_eq!(rt.state.active, usize::from(immediate));
+        if immediate {
+            assert_eq!(requests(&destination)[0].2["window_id"], "single");
+        } else {
+            assert!(requests(&destination).is_empty());
+        }
+    }
+}
+
+#[test]
+fn ctrl_tab_to_another_attached_session_on_this_host_dispatches_immediately() {
+    let (mut ws, rx) = tabbed_workspace("split");
+    let model = &mut ws.hosts[0].model;
+    let mut view = model.views["s"].clone();
+    view.session_id = Some("other".into());
+    model.sessions.push(session("other"));
+    model.views.insert("other".into(), view);
+    model.attached.insert("other".into());
+    let mut rt = runtime(ws);
+    cycle(&mut rt, false);
+    assert!(rx.try_iter().any(|c| matches!(c, HostCommand::Navigate {
+        session, window: Some(window), ..
+    } if session == "other" && window == "single")));
+}
+
+#[test]
 fn ctrl_tab_crosses_sidebar_order_but_only_attaches_the_settled_session() {
     let (seed, _) = tabbed_workspace("split");
     let mut ws = workspace_hosts(3);
     ws.hosts[0].model = seed.hosts[0].model.clone();
+    // Wrapping back to this open session during a repeat must keep the pending delay.
+    ws.hosts[0].model.attached.insert("s".into());
     let mut view = seed.hosts[0].model.views["s"].clone();
     view.session_id = Some("t".into());
     view.active_window_id = Some("t1".into());
@@ -296,23 +352,31 @@ fn a_session_read_only_for_activity_is_one_stop_until_it_is_opened_or_listed() {
     std::fs::remove_file(&rt.state.settings_path).ok();
 
     // With tabs listed in the sidebar its tabs are listed, so they are stops as before.
-    let (mut ws, _rx) = tabbed_workspace("split");
-    let mut view = ws.hosts[0].model.views["s"].clone();
-    view.session_id = Some("background".into());
-    let model = &mut ws.hosts[0].model;
-    model.sessions.push(session("background"));
-    model.views.insert("background".into(), view);
-    model.background_views.insert("background".into());
-    ws.settings.vertical_tabs = true;
-    if !ws.sidebar.is_open() {
-        ws.sidebar.toggle();
+    use rex_rune::settings::TabPosition::{ByState, Sidebar};
+    for (position, collapsed, listed) in [
+        (Sidebar, false, true),
+        (Sidebar, true, false),
+        (ByState, true, true),
+    ] {
+        let (mut ws, _rx) = tabbed_workspace("split");
+        let mut view = ws.hosts[0].model.views["s"].clone();
+        view.session_id = Some("background".into());
+        let model = &mut ws.hosts[0].model;
+        model.sessions.push(session("background"));
+        model.views.insert("background".into(), view);
+        model.background_views.insert("background".into());
+        ws.settings.hosts[0].collapsed = collapsed;
+        ws.set_tab_position(position);
+        let mut rt = runtime(ws);
+        cycle(&mut rt, false);
+        let p = rt.state.navigation.pending.as_ref().unwrap().visit.clone();
+        assert_eq!(p.session, "background");
+        assert_eq!(
+            p.window.is_some(),
+            listed,
+            "{position:?}, collapsed: {collapsed}"
+        );
     }
-    let mut rt = runtime(ws);
-    cycle(&mut rt, false);
-    let p = rt.state.navigation.pending.as_ref().unwrap().visit.clone();
-    assert_eq!(p.session, "background");
-    assert!(p.window.is_some(), "listed tabs are stops");
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 #[test]

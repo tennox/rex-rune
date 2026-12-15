@@ -78,6 +78,14 @@ pub enum NoticePosition {
     BottomRight,
 }
 
+/// Where this client lists tabs while the sidebar is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabPosition {
+    Top,
+    Sidebar,
+    ByState,
+}
+
 /// The space and decorations around terminal panes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,8 +105,8 @@ pub enum PaneHeader {
     /// Over the top of a pane while the pointer rests there; the terminal keeps its size.
     OnHover,
     Hidden,
-    /// With the density: on the cards of a split or zoomed tab in Comfortable, never in
-    /// Compact, and a single pane stays edge to edge.
+    /// A row in Comfortable, shared with the slot on a wide unsplit workspace tile.
+    /// Compact omits it. A lone tiled pane stays edge to edge.
     #[default]
     #[serde(other)]
     Auto,
@@ -359,6 +367,10 @@ pub struct Settings {
     /// Default on and omitted from `workspace.json` when true.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub sync_shared_hosts: bool,
+    /// Layer this computer's Rex config over every session, other hosts' included (#379).
+    /// Default on and omitted from `workspace.json` when true.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub local_rex_config: bool,
     /// None follows the current hostname rather than persisting a snapshot of it.
     pub client_label: Option<String>,
     pub last_host: Option<String>,
@@ -375,6 +387,9 @@ pub struct Settings {
     /// project-tag convention their names carry. Independent of where the toolbar's tab
     /// strip lives.
     pub sidebar_tree: bool,
+    /// Read the pair through `tab_position`. Older clients see Sidebar.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tabs_by_state: bool,
     pub pane_density: PaneDensity,
     pub pane_header: PaneHeader,
     pub pane_padding: f32,
@@ -527,6 +542,7 @@ impl Default for Settings {
                 shared: None,
             }],
             sync_shared_hosts: true,
+            local_rex_config: true,
             client_label: None,
             last_host: None,
             sessions: HashMap::new(),
@@ -536,6 +552,7 @@ impl Default for Settings {
             window_size: None,
             interface: interface::InterfaceConfig::default(),
             vertical_tabs: false,
+            tabs_by_state: false,
             pane_density: PaneDensity::default(),
             pane_header: PaneHeader::default(),
             pane_padding: 8.,
@@ -576,6 +593,19 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub fn tab_position(&self) -> TabPosition {
+        match (self.vertical_tabs, self.tabs_by_state) {
+            (false, _) => TabPosition::Top,
+            (true, false) => TabPosition::Sidebar,
+            (true, true) => TabPosition::ByState,
+        }
+    }
+
+    pub fn set_tab_position(&mut self, position: TabPosition) {
+        self.vertical_tabs = position != TabPosition::Top;
+        self.tabs_by_state = position == TabPosition::ByState;
+    }
+
     pub fn client_label(&self) -> String {
         self.client_label
             .as_deref()
@@ -998,7 +1028,23 @@ fn merge_settings(
             }
         }
     }
+    let font_before = typography::saved_font(disk).cloned();
     merge_object(disk, &base, &next);
+    typography::merge_face(disk, font_before.as_ref(), &base, &next);
+    // One choice in two keys. Otherwise a window picking Sidebar from Top
+    // could keep another window's By state bit (absent in both base and next).
+    const TAB_POSITION: [&str; 2] = ["vertical_tabs", "tabs_by_state"];
+    if TAB_POSITION
+        .iter()
+        .any(|key| base.get(*key) != next.get(*key))
+    {
+        for key in TAB_POSITION {
+            match next.remove(key) {
+                Some(value) => disk.insert(key.to_owned(), value),
+                None => disk.remove(key),
+            };
+        }
+    }
     if pins_touched {
         normalize_disk_pins(disk);
     }
@@ -1527,6 +1573,7 @@ mod tests {
         assert!(!old.generated_titles);
         assert_eq!(old.font_size, 17.);
         assert!(old.vertical_tabs);
+        assert_eq!(old.tab_position(), TabPosition::Sidebar);
         for generated_titles in [true, false] {
             let settings = Settings {
                 generated_titles,
@@ -1537,6 +1584,52 @@ mod tests {
             let back: Settings = serde_json::from_value(saved).unwrap();
             assert_eq!(back.generated_titles, generated_titles);
         }
+    }
+
+    #[test]
+    fn tab_position_round_trips_and_older_clients_see_sidebar() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.tab_position(), TabPosition::Top);
+        for position in [TabPosition::ByState, TabPosition::Sidebar, TabPosition::Top] {
+            settings.set_tab_position(position);
+            let saved = serde_json::to_value(&settings).unwrap();
+            assert_eq!(saved["vertical_tabs"], position != TabPosition::Top);
+            assert_eq!(
+                saved.get("tabs_by_state"),
+                (position == TabPosition::ByState).then_some(&Value::Bool(true))
+            );
+            let back: Settings = serde_json::from_value(saved).unwrap();
+            assert_eq!(back.tab_position(), position);
+        }
+        let top: Settings =
+            serde_json::from_str(r#"{"vertical_tabs":false,"tabs_by_state":true}"#).unwrap();
+        assert_eq!(top.tab_position(), TabPosition::Top);
+    }
+
+    #[test]
+    fn a_window_saving_its_tab_position_writes_both_keys_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        Settings::default().save(&path).unwrap();
+        let mut first = Settings::load(&path).unwrap();
+        let mut second = Settings::load(&path).unwrap();
+        first.set_tab_position(TabPosition::ByState);
+        first.save_merged(&path).unwrap();
+        second.set_tab_position(TabPosition::Sidebar);
+        second.save_merged(&path).unwrap();
+        first.font_size = 19.;
+        first.save_merged(&path).unwrap();
+        let back = Settings::load(&path).unwrap();
+        assert_eq!(back.tab_position(), TabPosition::Sidebar);
+        assert_eq!(back.font_size, 19.);
+        first.set_tab_position(TabPosition::Top);
+        first.save_merged(&path).unwrap();
+        second.set_tab_position(TabPosition::ByState);
+        second.save_merged(&path).unwrap();
+        assert_eq!(
+            Settings::load(&path).unwrap().tab_position(),
+            TabPosition::ByState
+        );
     }
 
     #[test]
@@ -1783,8 +1876,13 @@ mod tests {
             serde_json::from_str(r#"{"hosts":[{"label":"a","endpoint":"unix:///run/rex.sock"}]}"#)
                 .unwrap();
         assert!(old.sync_shared_hosts);
+        assert!(old.local_rex_config);
         assert_eq!(old.hosts[0].shared, None);
         let default_json = serde_json::to_value(&old).unwrap();
+        assert!(
+            default_json.get("local_rex_config").is_none(),
+            "local_rex_config is omitted when default true"
+        );
         assert!(
             default_json.get("sync_shared_hosts").is_none(),
             "sync_shared_hosts is omitted when default true"
@@ -1796,18 +1894,21 @@ mod tests {
 
         let mut modified = old;
         modified.sync_shared_hosts = false;
+        modified.local_rex_config = false;
         modified.hosts[0].shared = Some(SharedLink {
             id: "host:0199abcd-1234-7abc-8def-0123456789ab".into(),
             from: "unix:///run/user/1000/rex/server.sock".into(),
         });
         let saved = serde_json::to_value(&modified).unwrap();
         assert_eq!(saved["sync_shared_hosts"], false);
+        assert_eq!(saved["local_rex_config"], false);
         assert_eq!(
             saved["hosts"][0]["shared"]["id"],
             "host:0199abcd-1234-7abc-8def-0123456789ab"
         );
         let back: Settings = serde_json::from_value(saved).unwrap();
         assert!(!back.sync_shared_hosts);
+        assert!(!back.local_rex_config);
         assert_eq!(back.hosts[0].shared, modified.hosts[0].shared);
     }
 

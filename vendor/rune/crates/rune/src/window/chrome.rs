@@ -3,7 +3,6 @@
 //! (`Cx::titlebar_inset`, `Cx::chrome_insets`, the caption buttons drawn over the view).
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
-#[cfg(not(target_os = "macos"))]
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::window::Window;
 
@@ -17,7 +16,7 @@ pub(in crate::window) mod full_screen;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 pub(in crate::window) mod linux_wm_state;
 #[cfg(target_os = "macos")]
-pub(in crate::window) mod mac;
+pub(crate) mod mac;
 pub(in crate::window) mod platform_sync;
 #[cfg(test)]
 mod tests;
@@ -299,10 +298,13 @@ pub(in crate::window) fn titlebar_double_click(window: &Window) {
 /// button (one that isn't resizable) only restores. Adopted macOS panels ignore it.
 pub(in crate::window) fn toggle_maximized(window: &Window) {
     #[cfg(target_os = "macos")]
-    if crate::platform::macos::is_panel(window) { return; }
-    let maximized = window.is_maximized();
-    if maximized || window.enabled_buttons().contains(winit::window::WindowButtons::MAXIMIZE) {
-        window.set_maximized(!maximized);
+    mac::toggle_maximized(window);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let maximized = window.is_maximized();
+        if maximized || window.enabled_buttons().contains(winit::window::WindowButtons::MAXIMIZE) {
+            window.set_maximized(!maximized);
+        }
     }
 }
 
@@ -416,7 +418,13 @@ fn is_wayland_window(window: &Window) -> bool {
 
 /// Sizes the window's content to `size` points. Returns the applied physical size when the
 /// platform resizes immediately without sending `WindowEvent::Resized` (Wayland).
-#[cfg(not(target_os = "macos"))]
+#[cfg_attr(
+    all(
+        target_os = "macos",
+        not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)),
+    ),
+    allow(dead_code)
+)]
 pub(in crate::window) fn request_inner_size(window: &Window, size: (f32, f32)) -> Option<PhysicalSize<u32>> {
     #[cfg(target_os = "windows")]
     if crate::platform::win32::request_inner_size(window, size) { return None; }

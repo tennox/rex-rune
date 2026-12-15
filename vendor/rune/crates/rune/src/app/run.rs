@@ -3,11 +3,23 @@
 use super::*;
 
 impl<S: 'static> App<S> {
-    /// Build the first state with `f` instead of `AppSpec::init`, so it can capture what the
-    /// host already made (a channel, a handle to its runtime). Scenes still apply on top.
+    /// Build the first state with `f` instead of [`AppSpec::init`], so it can capture and move
+    /// handles the host already made (such as a channel, observer, or [`AppHandle`]) without
+    /// thread-local globals. Scenes (`--scene`) and saved-state restoration still apply on top.
+    ///
+    /// See also [`App::new_with`], [`App::with_state`], [`AppSpec::without_init`], and
+    /// [`AppSpec::with_init`].
     pub fn init(mut self, f: impl FnOnce() -> S + 'static) -> Self {
         self.init = Some(Box::new(f));
         self
+    }
+
+    /// Seed the app with an already-constructed initial `state` instead of calling
+    /// [`AppSpec::init`]. Scenes (`--scene`) and saved-state restoration still apply on top.
+    ///
+    /// Equivalent to `self.init(move || state)`.
+    pub fn with_state(self, state: S) -> Self {
+        self.init(move || state)
     }
 
     /// Read Rune's flags from `argv` (without the program name) instead of the process's
@@ -136,23 +148,17 @@ impl<S: 'static> App<S> {
         #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
         rune_text::segmenter::install();
         if args.headless() {
-            #[cfg(any(feature = "tooling", debug_assertions))]
+            #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
             {
-                let headless = match scope {
-                    crate::tooling::RunScope::Scoped => Some(crate::tooling::HeadlessScopeGuard::enter()),
-                    crate::tooling::RunScope::Process => {
-                        #[cfg(not(test))]
-                        crate::audio::set_headless_audio(true);
-                        #[cfg(test)]
-                        crate::audio::set_headless_audio_for_thread(Some(true));
-                        None
-                    }
-                };
-                crate::render::discard_prewarm();
+                let headless = crate::tooling::enter_headless_scope(scope);
+                if !args.first_pixels {
+                    crate::render::discard_prewarm();
+                }
                 crate::tooling::try_headless(self, args)?;
+                crate::tooling::signal_process_headless_ready();
                 Ok(headless.as_ref().and_then(crate::tooling::HeadlessScopeGuard::report))
             }
-            #[cfg(not(any(feature = "tooling", debug_assertions)))]
+            #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)))]
             Err(crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into()))
         } else {
             if self.open && let Some(name) = args.scene.as_deref() {
@@ -203,6 +209,9 @@ impl<S: 'static> App<S> {
                     Some(init) => init(),
                     None => (self.spec.init)(),
                 });
+                if let Some(bytes) = self.saved_state.take_initial() {
+                    let _ = self.saved_state.restore(&mut state, &bytes);
+                }
                 if let Some(f) = scene_fn { f(&mut state); }
                 state
             })

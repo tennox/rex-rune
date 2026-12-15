@@ -19,6 +19,29 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().accessibility_action(key, action, data)
     }
 
+    #[inline(always)]
+    pub fn accessibility_action_by_role(
+        &mut self,
+        role: &str,
+        name: &str,
+        action: accesskit::Action,
+        data: Option<accesskit::ActionData>,
+    ) -> Result<bool, RoleQueryError> {
+        self.core_mut().accessibility_action_by_role(role, name, action, data)
+    }
+
+    #[inline(always)]
+    pub fn accessibility_action_by_role_in(
+        &mut self,
+        within: &str,
+        role: &str,
+        name: &str,
+        action: accesskit::Action,
+        data: Option<accesskit::ActionData>,
+    ) -> Result<bool, RoleQueryError> {
+        self.core_mut().accessibility_action_by_role_in(within, role, name, action, data)
+    }
+
     #[cfg(test)]
     #[inline(always)]
     pub(crate) fn a11y_activate(&mut self, name: &str) { self.core_mut().a11y_activate(name); }
@@ -26,6 +49,12 @@ impl<S: 'static> Runtime<S> {
     #[cfg(test)]
     #[inline(always)]
     pub(crate) fn a11y_deactivate(&mut self) { self.core_mut().a11y_deactivate(); }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn set_system_screen_reader(&mut self, active: bool) {
+        self.core_mut().set_system_screen_reader(active);
+    }
 
     #[cfg(test)]
     #[inline(always)]
@@ -42,9 +71,11 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn accessibility_tree(&self) -> accesskit::TreeUpdate { self.core().accessibility_tree() }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     #[inline(always)]
     pub fn accessibility_json(&self) -> serde_json::Value { self.core().accessibility_json() }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     #[inline(always)]
     pub fn a11y_json(&self) -> String { self.core().a11y_json() }
 
@@ -74,6 +105,21 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub(crate) fn export_nodes(&self) -> Vec<web_export::ExportNode> { self.core().export_nodes() }
+
+    /// Captures the current laid-out frame as a static `[data-rune-static]` HTML and CSS
+    /// first-frame snapshot matching CLI `--html` output, without mutating layout, scroll, or
+    /// animations.
+    ///
+    /// Safe to call from headless [`Runtime`] tests, [`App::on_frame_drawn`](crate::App::on_frame_drawn),
+    /// or after [`Runtime::frame`]; from handlers, `poll`, or [`App::on_quit`](crate::App::on_quit)
+    /// (web `pagehide`), use [`Tx::snapshot_static_html`](crate::Tx::snapshot_static_html).
+    #[inline(always)]
+    pub fn snapshot_static_html(
+        &self,
+        opts: crate::StaticHtmlOptions,
+    ) -> Result<crate::StaticHtmlSnapshot, crate::StaticHtmlError> {
+        self.core().snapshot_static_html(opts)
+    }
 
     #[inline(always)]
     pub(crate) fn page_mode(&mut self) { self.core_mut().page_mode(); }

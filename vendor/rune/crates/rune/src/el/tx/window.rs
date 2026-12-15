@@ -14,9 +14,9 @@ pub enum Shell {
     Relaunch,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Shell {
     /// What follows the app's exit for this request, when it quits.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn after(self) -> Option<crate::quit::After> {
         match self {
             Shell::Close => None,
@@ -89,21 +89,6 @@ impl Tx {
     /// `App::on_close_request` before closing. Programmatic app code calls `Self::close_window`.
     pub(crate) fn request_user_close(&mut self) {
         self.cold_mut().user_close_request = true;
-    }
-
-    /// Quit the app after this handler, whether or not it keeps running without a window. Every
-    /// open window's `App::on_quit` runs as it ends; no `on_close` does.
-    pub fn quit(&mut self) {
-        let cold = self.cold_mut();
-        cold.shell = cold.shell.max(Some(Shell::Quit));
-    }
-
-    /// Quit the app as [`Tx::quit`] does, then start it again, with the same arguments, once
-    /// this process has exited, as Electron's `app.relaunch()` and `app.quit()` do: a menu's
-    /// Restart, or an update put in place. A system shutdown or logoff that ends the app first
-    /// doesn't start it again.
-    pub fn relaunch(&mut self) {
-        self.cold_mut().shell = Some(Shell::Relaunch);
     }
 
     /// Minimize this window after this handler, as its minimize button would (winit's
@@ -302,6 +287,32 @@ impl Tx {
         self.cold_mut().document_edited = Some(edited);
     }
 
+    /// On web (`wasm32`), arms (`true`) or disarms (`false`) the browser's native "Leave site?"
+    /// confirmation prompt (`beforeunload` with `preventDefault()` and `returnValue = ""`) when
+    /// the user closes, reloads, or navigates away from the tab.
+    ///
+    /// Rune attaches the `beforeunload` listener only while `confirm` is `true` and detaches it
+    /// immediately when set back to `false` (or when the app quits or unmounts), so clean tabs
+    /// keep full browser back/forward cache (bfcache) eligibility. Repeated calls with the same
+    /// value are a no-op; multiple calls in one turn merge last-call-wins. Pair with
+    /// [`App::on_quit`](crate::App::on_quit) to flush unsaved state synchronously on `pagehide`.
+    /// No-op on native desktop, mobile, overlays, and headless runs.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, Tx, el};
+    ///
+    /// App::new(AppSpec::new("Draft", (640.0, 480.0), || false, |_, _| {
+    ///     el().on_press(|dirty: &mut bool, tx: &mut Tx| {
+    ///         *dirty = true;
+    ///         tx.set_confirm_leave(true);
+    ///     })
+    /// }))
+    /// .run();
+    /// ```
+    pub fn set_confirm_leave(&mut self, confirm: bool) {
+        self.cold_mut().confirm_leave = Some(confirm);
+    }
+
     /// Have a screen reader say `text` after this handler, without moving focus: a reply that
     /// finished, a request that arrived, an item that moved. `Polite` waits for the reader to
     /// finish what it's saying; `Assertive` interrupts it (errors and requests that block
@@ -312,9 +323,14 @@ impl Tx {
     /// `Assertive` strictly ahead of `Polite`, so a later `Polite` update never overwrites or
     /// downgrades an undelivered `Assertive` alert. Saying the same words again says them again.
     /// With no assistive technology listening it costs only the queued string.
+    #[inline]
     pub fn announce(&mut self, text: impl Into<String>, how: crate::LiveRegion) {
         if how == crate::LiveRegion::Off { return; }
-        let text = text.into();
+        self.announce_text(text.into(), how);
+    }
+
+    /// The non-generic body of [`Tx::announce`], shared by every `text` type.
+    fn announce_text(&mut self, text: String, how: crate::LiveRegion) {
         if text.trim().is_empty() { return; }
         self.cold_mut().announcements.push((text, how));
     }
@@ -323,10 +339,12 @@ impl Tx {
     /// for `http:` and `https:`, the mail app for `mailto:`. Other schemes (`file:`, an app's
     /// own) and malformed links are refused here with the reason and nothing opens. Headless
     /// runs and tests open nothing; read the requests with `Runtime::take_url_requests`.
-    /// [`Tx::open_url_then`] also says whether the open worked.
+    /// [`Tx::open_url_then`] also says whether the open worked; failure logs strip userinfo,
+    /// non-root paths, queries, fragments, and `mailto:` recipients, and
+    /// [`Tx::open_url_redacted`] / [`Tx::open_url_redacted_then`] omit the URL completely.
     pub fn open_url(&mut self, url: &str) -> Result<(), crate::open_url::OpenUrlError> {
         let url = crate::open_url::check(url)?;
-        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: false, opened: None });
+        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: false, redact_logs: false, opened: None });
         Ok(())
     }
 
@@ -334,10 +352,49 @@ impl Tx {
     /// [`App::same_tab_router`](crate::App::same_tab_router) gets it first (a single-page app
     /// routes it with `history.pushState`), else the browser loads it with `location.assign`.
     /// On web a link without a scheme (`/notes/42`) is relative to the page. Native opens it as
-    /// `open_url` does, and headless runs record it with the others.
+    /// `open_url` does, and headless runs record it with the others. Use
+    /// [`Tx::open_url_same_tab_redacted`] or [`Tx::open_url_same_tab_redacted_then`] to omit
+    /// the URL completely from failure logs.
     pub fn open_url_same_tab(&mut self, url: &str) -> Result<(), crate::open_url::OpenUrlError> {
         let url = crate::open_url::check_same_tab(url)?;
-        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: true, opened: None });
+        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: true, redact_logs: false, opened: None });
+        Ok(())
+    }
+
+    /// On web, pushes a new browser history entry via `history.pushState` and updates
+    /// [`Cx::current_url`](crate::Cx::current_url) without reloading the page or re-firing
+    /// [`App::on_url_change`](crate::App::on_url_change).
+    ///
+    /// Accepts relative paths, queries, and fragments (`/notes/42`, `?tab=info`, `#top`) or
+    /// same-origin `http:`/`https:` URLs. Malformed URLs, `mailto:`, and non-HTTP schemes are
+    /// refused here with [`OpenUrlError`](crate::OpenUrlError); cross-origin targets and browser
+    /// `SecurityError` rejections are caught cleanly without updating the cached URL.
+    ///
+    /// Headless runs resolve relative URLs against [`Runtime::current_url`](crate::Runtime::current_url),
+    /// update it, and record the request for
+    /// [`Runtime::take_history_requests`](crate::Runtime::take_history_requests). Clean no-op on
+    /// live native windows.
+    pub fn push_url(&mut self, url: &str) -> Result<(), crate::open_url::OpenUrlError> {
+        let url = crate::open_url::check_history_url(url)?;
+        self.cold_mut().history_urls.push(crate::open_url::HistoryRequest {
+            url,
+            action: crate::open_url::HistoryAction::Push,
+        });
+        Ok(())
+    }
+
+    /// On web, replaces the current browser history entry via `history.replaceState` and updates
+    /// [`Cx::current_url`](crate::Cx::current_url) without pushing a new Back/Forward entry or
+    /// re-firing [`App::on_url_change`](crate::App::on_url_change).
+    ///
+    /// Uses the same URL validation, cross-origin safety, headless recording, and native no-op
+    /// behavior as [`Self::push_url`].
+    pub fn replace_url(&mut self, url: &str) -> Result<(), crate::open_url::OpenUrlError> {
+        let url = crate::open_url::check_history_url(url)?;
+        self.cold_mut().history_urls.push(crate::open_url::HistoryRequest {
+            url,
+            action: crate::open_url::HistoryAction::Replace,
+        });
         Ok(())
     }
 
@@ -435,6 +492,18 @@ impl Tx {
     /// ```
     pub fn set_keep_awake(&mut self, keep_awake: bool) {
         self.cold_mut().keep_awake = Some(keep_awake);
+    }
+
+    /// Updates per-screen mobile system chrome preferences (supported orientations, status bar
+    /// visibility and style, home indicator auto-hide, and deferred system-gesture edges); the
+    /// last call in a turn wins.
+    ///
+    /// Applied immediately on iOS via `UIViewController` appearance and orientation refresh hooks;
+    /// tracked in [`Cx::system_chrome`](crate::Cx::system_chrome) and
+    /// [`Runtime::system_chrome`](crate::Runtime::system_chrome) as a zero-overhead no-op on
+    /// desktop and web.
+    pub fn set_system_chrome(&mut self, chrome: crate::SystemChrome) {
+        self.cold_mut().system_chrome = Some(chrome);
     }
 
     /// Resize this window's content to `size` points, as an onboarding window changes height
@@ -576,8 +645,9 @@ impl Tx {
 
     /// The key of the window this handler or hook is running in: the key passed to
     /// [`SharedWindowSpec::new`](crate::SharedWindowSpec::new) or
-    /// [`WindowSpec::new`](crate::WindowSpec::new), `"main"` for [`App::run`](crate::App::run)
-    /// (matching [`Cx::window_key`](crate::Cx::window_key) and
+    /// [`WindowSpec::new`](crate::WindowSpec::new), [`App::window_key`](crate::App::window_key)
+    /// (defaulting to `"main"` for [`App::run`](crate::App::run), matching
+    /// [`Cx::window_key`](crate::Cx::window_key) and
     /// [`WindowHandle::key`](crate::WindowHandle::key)), or the `canvas_id` of a shared
     /// [`WebIsland`](crate::WebIsland).
     ///

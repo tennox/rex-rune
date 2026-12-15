@@ -1,13 +1,13 @@
 //! Lazy flat-CSR coarse screen-space grid over per-frame hit vectors (`hits`, `wheel_hits`,
 //! `help_hits`, `drop_hits`). Built on first point query when a list has at least
 //! [`GRID_THRESHOLD`] entries, leaving paint and `PaintKeep` bulk copies untouched.
-use std::ops::ControlFlow;
-
 use super::*;
+
+mod lookup;
 
 /// Minimum hit entries before building a spatial grid; below this a linear reverse scan fits in
 /// a few cache lines and allocates nothing.
-pub(super) const GRID_THRESHOLD: usize = 64;
+pub(super) const GRID_THRESHOLD: usize = 16;
 
 /// Max 2D cells a single hit rect may replicate into before promoting to a 1D band or `overflow`.
 const MAX_CELLS_PER_RECT: usize = 16;
@@ -23,14 +23,14 @@ const MAX_DIM: usize = 64;
 const MAX_INDEXED_LEN: usize = (u32::MAX as usize) / MAX_CELLS_PER_RECT;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct GridStamp {
-    seq: u64,
-    len: usize,
-    ptr: *const (),
-    viewport: [u32; 2],
-    scale_bits: u32,
-    turn_len: usize,
-    nodes_gen: u64,
+pub(super) struct GridStamp {
+    pub(super) seq: u64,
+    pub(super) len: usize,
+    pub(super) ptr: *const (),
+    pub(super) viewport: [u32; 2],
+    pub(super) scale_bits: u32,
+    pub(super) turn_len: usize,
+    pub(super) nodes_gen: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -44,10 +44,12 @@ enum Placement {
 
 #[derive(Default)]
 pub(super) struct SpatialGrid {
-    stamp: Option<GridStamp>,
+    pub(super) stamp: Option<GridStamp>,
     active: bool,
     vw: f32,
     vh: f32,
+    scale_x: f32,
+    scale_y: f32,
     cols: usize,
     rows: usize,
     cell_offsets: Vec<u32>,
@@ -63,9 +65,11 @@ pub(super) struct SpatialGrid {
 }
 
 #[derive(Default)]
-struct PresentIds {
-    stamp: Option<(u64, usize, *const ())>,
+pub(super) struct PresentIds {
+    pub(super) stamp: Option<(u64, usize, *const ())>,
     ids: HashSet<NodeId>,
+    #[cfg(test)]
+    rebuilds: usize,
 }
 
 #[derive(Default)]
@@ -74,24 +78,43 @@ pub(super) struct HitGrids {
     pub(super) wheel: SpatialGrid,
     pub(super) help: SpatialGrid,
     pub(super) drops: SpatialGrid,
-    present_hits: PresentIds,
+    pub(super) present_hits: PresentIds,
+    pub(super) presented_runs: super::presented_cursor::PresentedRunCache,
 }
 
-/// Largest `f32` strictly less than positive finite `v`.
-#[inline]
-fn prev_f32_positive(v: f32) -> f32 {
-    debug_assert!(v > 0.0 && v.is_finite());
-    f32::from_bits(v.to_bits() - 1)
+impl SpatialGrid {
+    pub(super) fn retained_bytes(&self) -> usize {
+        let u32_caps = self.cell_offsets.capacity() + self.cell_entries.capacity()
+            + self.y_offsets.capacity() + self.y_entries.capacity()
+            + self.x_offsets.capacity() + self.x_entries.capacity() + self.overflow.capacity();
+        u32_caps.saturating_mul(size_of::<u32>())
+            .saturating_add(self.scratch.capacity().saturating_mul(size_of::<Placement>()))
+    }
 }
 
-/// Monotone non-decreasing cell coordinate in `0..count` for finite `0.0 <= v <= max_v`.
-#[inline]
-fn cell_index(v: f32, max_v: f32, count: usize) -> usize {
-    let f = (f64::from(v) * (count as f64) / f64::from(max_v)).floor();
+impl HitGrids {
+    pub(super) fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            .saturating_add(self.hits.retained_bytes()).saturating_add(self.wheel.retained_bytes())
+            .saturating_add(self.help.retained_bytes()).saturating_add(self.drops.retained_bytes())
+            .saturating_add(self.present_hits.ids.capacity().saturating_mul(size_of::<NodeId>() + 1))
+            .saturating_add(self.presented_runs.retained_bytes())
+    }
+}
+
+/// Division-free monotone non-decreasing cell coordinate in `0..count` for finite `0.0 <= v`.
+#[inline(always)]
+fn cell_index_fast(v: f32, scale: f32, count: usize) -> usize {
+    let f = v * scale;
     if f <= 0.0 { 0 } else { (f as usize).min(count - 1) }
 }
 
 fn grid_dims(len: usize, vw: f32, vh: f32) -> (usize, usize) {
+    // Small lists (16..64 entries, such as a 30-row viewport or popup menu) get a compact 8×16
+    // vertical-band grid (~516 B offsets) so stacked full-width rows separate cleanly into YBands.
+    if len < 64 {
+        return (MIN_DIM, (MIN_DIM * 2).min(MAX_DIM));
+    }
     let target = (len / 2).clamp(MIN_DIM * MIN_DIM, MAX_DIM * MAX_DIM) as f64;
     let aspect = (f64::from(vw) / f64::from(vh)).clamp(0.125, 8.0);
     let cols = (target * aspect).sqrt().round().clamp(MIN_DIM as f64, MAX_DIM as f64) as usize;
@@ -100,7 +123,15 @@ fn grid_dims(len: usize, vw: f32, vh: f32) -> (usize, usize) {
 }
 
 #[inline]
-fn classify_rect(r: [f32; 4], vw: f32, vh: f32, cols: usize, rows: usize) -> Placement {
+fn classify_rect(
+    r: [f32; 4],
+    vw: f32,
+    vh: f32,
+    scale_x: f32,
+    scale_y: f32,
+    cols: usize,
+    rows: usize,
+) -> Placement {
     let [x0, y0, x1, y1] = r;
     if !(x0 < x1 && y0 < y1) {
         return Placement::Skip;
@@ -111,14 +142,16 @@ fn classify_rect(r: [f32; 4], vw: f32, vh: f32, cols: usize, rows: usize) -> Pla
     if x1 <= 0.0 || x0 >= vw || y1 <= 0.0 || y0 >= vh {
         return Placement::Skip;
     }
-    let lo_x = if x0 > 0.0 { x0 } else { 0.0 };
-    let lo_y = if y0 > 0.0 { y0 } else { 0.0 };
-    let hi_x = prev_f32_positive(x1.min(vw));
-    let hi_y = prev_f32_positive(y1.min(vh));
-    let cx0 = cell_index(lo_x, vw, cols);
-    let cx1 = cell_index(hi_x, vw, cols);
-    let cy0 = cell_index(lo_y, vh, rows);
-    let cy1 = cell_index(hi_y, vh, rows);
+    // 1-ULP conservative cell margin at build time so division-free `v * scale` queries never
+    // miss an entry on cell boundaries under f32 rounding or reciprocal scale error.
+    let lo_x = if x0 > 0.0 { x0.next_down().max(0.0) } else { 0.0 };
+    let lo_y = if y0 > 0.0 { y0.next_down().max(0.0) } else { 0.0 };
+    let hi_x = x1.min(vw);
+    let hi_y = y1.min(vh);
+    let cx0 = cell_index_fast(lo_x, scale_x, cols);
+    let cx1 = cell_index_fast(hi_x, scale_x, cols);
+    let cy0 = cell_index_fast(lo_y, scale_y, rows);
+    let cy1 = cell_index_fast(hi_y, scale_y, rows);
     let span_x = cx1 - cx0 + 1;
     let span_y = cy1 - cy0 + 1;
     if span_x * span_y <= MAX_CELLS_PER_RECT {
@@ -166,17 +199,43 @@ pub(super) fn conservative_turned_bbox(t: Turn, r: [f32; 4], s: f32) -> [f32; 4]
     intersect([b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad], outer)
 }
 
+/// Result of a [`SpatialGrid::query_fast`] lookup: a single slice when at most one bucket
+/// (`cell`, `y_band`, `x_band`, or `overflow`) is populated, avoiding the 4-way merge loop.
+pub(super) enum GridQuery<'a> {
+    Single(&'a [u32]),
+    Multi([&'a [u32]; 4]),
+}
+
 impl SpatialGrid {
     #[inline]
-    fn is_fresh(&self, stamp: GridStamp) -> bool {
+    pub(super) fn is_fresh(&self, stamp: GridStamp) -> bool {
         self.stamp == Some(stamp)
     }
 
-    fn rebuild(&mut self, stamp: GridStamp, vw: f32, vh: f32, len: usize, mut rect_of: impl FnMut(usize) -> [f32; 4]) {
+    #[inline]
+    pub(super) fn deactivate(&mut self) {
+        self.active = false;
+        self.stamp = None;
+    }
+
+    pub(super) fn rebuild(&mut self, stamp: GridStamp, vw: f32, vh: f32, len: usize, rect_of: impl FnMut(usize) -> [f32; 4]) {
+        self.rebuild_raw(vw, vh, len, rect_of);
+        self.stamp = Some(stamp);
+        #[cfg(test)]
+        { self.rebuilds += 1; }
+    }
+
+    pub(super) fn rebuild_raw(&mut self, vw: f32, vh: f32, len: usize, mut rect_of: impl FnMut(usize) -> [f32; 4]) {
         let (cols, rows) = grid_dims(len, vw, vh);
         let num_cells = cols * rows;
+        let inv_vw = 1.0 / vw;
+        let inv_vh = 1.0 / vh;
+        let scale_x = (cols as f32) * inv_vw;
+        let scale_y = (rows as f32) * inv_vh;
         self.vw = vw;
         self.vh = vh;
+        self.scale_x = scale_x;
+        self.scale_y = scale_y;
         self.cols = cols;
         self.rows = rows;
         self.cell_offsets.clear();
@@ -190,7 +249,7 @@ impl SpatialGrid {
         self.scratch.reserve(len);
 
         for idx in 0..len {
-            let p = classify_rect(rect_of(idx), vw, vh, cols, rows);
+            let p = classify_rect(rect_of(idx), vw, vh, scale_x, scale_y, cols, rows);
             self.scratch.push(p);
             match p {
                 Placement::Skip => {}
@@ -259,35 +318,145 @@ impl SpatialGrid {
         self.x_offsets[0] = 0;
 
         self.active = true;
-        self.stamp = Some(stamp);
-        #[cfg(test)]
-        { self.rebuilds += 1; }
     }
 
     #[inline]
-    fn query_slices(&self, x: f32, y: f32) -> Option<[&[u32]; 4]> {
+    pub(super) fn query_slices(&self, x: f32, y: f32) -> Option<[&[u32]; 4]> {
         if !self.active || !(x >= 0.0 && y >= 0.0 && x < self.vw && y < self.vh) {
             return None;
         }
-        let cx = cell_index(x, self.vw, self.cols);
-        let cy = cell_index(y, self.vh, self.rows);
+        let cx = cell_index_fast(x, self.scale_x, self.cols);
+        let cy = cell_index_fast(y, self.scale_y, self.rows);
         let ci = cy * self.cols + cx;
         let cell = &self.cell_entries[self.cell_offsets[ci] as usize..self.cell_offsets[ci + 1] as usize];
         let y_band = &self.y_entries[self.y_offsets[cy] as usize..self.y_offsets[cy + 1] as usize];
         let x_band = &self.x_entries[self.x_offsets[cx] as usize..self.x_offsets[cx + 1] as usize];
         Some([cell, y_band, x_band, &self.overflow])
     }
+
+    /// Fast query returning [`GridQuery::Single`] whenever at most one of the four buckets is
+    /// non-empty at `(x, y)`, letting callers iterate a single slice directly without the 4-way
+    /// tournament merge.
+    #[inline]
+    pub(super) fn query_fast(&self, x: f32, y: f32) -> Option<GridQuery<'_>> {
+        let [cell, y_band, x_band, overflow] = self.query_slices(x, y)?;
+        if y_band.is_empty() && x_band.is_empty() && overflow.is_empty() {
+            return Some(GridQuery::Single(cell));
+        }
+        if cell.is_empty() && x_band.is_empty() && overflow.is_empty() {
+            return Some(GridQuery::Single(y_band));
+        }
+        if cell.is_empty() && y_band.is_empty() && overflow.is_empty() {
+            return Some(GridQuery::Single(x_band));
+        }
+        if cell.is_empty() && y_band.is_empty() && x_band.is_empty() {
+            return Some(GridQuery::Single(overflow));
+        }
+        Some(GridQuery::Multi([cell, y_band, x_band, overflow]))
+    }
+
+    /// Whether `(x, y)` and its 1-ULP neighbors map to the same grid cell (or the grid is
+    /// inactive), guaranteeing non-power-of-two `x / zoom` rounding cannot miss a cell edge.
+    #[cfg(target_os = "windows")]
+    #[inline]
+    pub(super) fn cell_safe_for_ulp(&self, x: f32, y: f32) -> bool {
+        if !self.active {
+            return true;
+        }
+        let (x_lo, x_hi) = (x.next_down(), x.next_up());
+        let (y_lo, y_hi) = (y.next_down(), y.next_up());
+        if !(x_lo >= 0.0 && y_lo >= 0.0 && x_hi < self.vw && y_hi < self.vh) {
+            return false;
+        }
+        cell_index_fast(x_lo, self.scale_x, self.cols) == cell_index_fast(x_hi, self.scale_x, self.cols)
+            && cell_index_fast(y_lo, self.scale_y, self.rows) == cell_index_fast(y_hi, self.scale_y, self.rows)
+    }
+}
+
+/// Walks a [`GridQuery`] in exact descending index order with a zero-merge fast-out over the
+/// leading suffix of `cell` or `y_band` strictly above the maximum index of the other buckets.
+#[inline]
+pub(super) fn find_rev_query<T>(query: GridQuery<'_>, mut f: impl FnMut(usize) -> Option<T>) -> Option<T> {
+    match query {
+        GridQuery::Single(indices) => {
+            for &idx in indices.iter().rev() {
+                if let Some(out) = f(idx as usize) {
+                    return Some(out);
+                }
+            }
+            None
+        }
+        GridQuery::Multi(mut slices) => {
+            let [cell, y_band, x_band, overflow] = slices;
+            let cell_top = cell.last().copied();
+            let y_top = y_band.last().copied();
+            let x_top = x_band.last().copied();
+            let ov_top = overflow.last().copied();
+            let x_ov_max = match (x_top, ov_top) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let cell_floor = match (y_top, x_ov_max) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(ct) = cell_top
+                && cell_floor.is_none_or(|fl| ct > fl)
+            {
+                let mut cutoff = cell.len();
+                while cutoff > 0 {
+                    let idx = cell[cutoff - 1];
+                    if cell_floor.is_some_and(|fl| idx <= fl) {
+                        break;
+                    }
+                    cutoff -= 1;
+                    if let Some(out) = f(idx as usize) {
+                        return Some(out);
+                    }
+                }
+                slices[0] = &cell[..cutoff];
+            } else {
+                let y_floor = match (cell_top, x_ov_max) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                if let Some(yt) = y_top
+                    && y_floor.is_none_or(|fl| yt > fl)
+                {
+                    let mut cutoff = y_band.len();
+                    while cutoff > 0 {
+                        let idx = y_band[cutoff - 1];
+                        if y_floor.is_some_and(|fl| idx <= fl) {
+                            break;
+                        }
+                        cutoff -= 1;
+                        if let Some(out) = f(idx as usize) {
+                            return Some(out);
+                        }
+                    }
+                    slices[1] = &y_band[..cutoff];
+                }
+            }
+            let mut cur = RevCursor::Grid(slices);
+            while let Some(idx) = cur.next() {
+                if let Some(out) = f(idx) {
+                    return Some(out);
+                }
+            }
+            None
+        }
+    }
 }
 
 /// Descending iterator over pairwise-disjoint ascending `u32` slices, or a full `0..rem` range.
-enum RevCursor<'a> {
+pub(super) enum RevCursor<'a> {
     Full(usize),
     Grid([&'a [u32]; 4]),
 }
 
 impl RevCursor<'_> {
     #[inline]
-    fn next(&mut self) -> Option<usize> {
+    pub(super) fn next(&mut self) -> Option<usize> {
         match self {
             Self::Full(rem) => {
                 if *rem == 0 { return None; }
@@ -333,8 +502,29 @@ fn pop_min(slices: &mut [&[u32]; 4]) -> Option<usize> {
     Some(v as usize)
 }
 
+/// Ascending iterator over pairwise-disjoint ascending `u32` slices, or a full `cur..end` range.
+pub(super) enum FwdCursor<'a> {
+    Full { cur: usize, end: usize },
+    Grid([&'a [u32]; 4]),
+}
+
+impl FwdCursor<'_> {
+    #[inline]
+    pub(super) fn next(&mut self) -> Option<usize> {
+        match self {
+            Self::Full { cur, end } => {
+                if *cur >= *end { return None; }
+                let idx = *cur;
+                *cur += 1;
+                Some(idx)
+            }
+            Self::Grid(slices) => pop_min(slices),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
-enum GridKind {
+pub(super) enum GridKind {
     Hits,
     Wheel,
     Help,
@@ -360,424 +550,5 @@ impl HitGrids {
             GridKind::Help => &mut self.help,
             GridKind::Drops => &mut self.drops,
         }
-    }
-}
-
-impl RuntimeCore {
-    #[inline]
-    fn should_use_grid(&self, len: usize, x: f32, y: f32) -> bool {
-        let (vw, vh) = self.viewport;
-        len >= GRID_THRESHOLD
-            && len <= MAX_INDEXED_LEN
-            && vw > 0.0
-            && vh > 0.0
-            && vw.is_finite()
-            && vh.is_finite()
-            && x >= 0.0
-            && y >= 0.0
-            && x < vw
-            && y < vh
-    }
-
-    #[inline]
-    fn grid_stamp<T>(&self, slice: &[T]) -> GridStamp {
-        GridStamp {
-            seq: self.hit.grid_seq(),
-            len: slice.len(),
-            ptr: slice.as_ptr().cast(),
-            viewport: [self.viewport.0.to_bits(), self.viewport.1.to_bits()],
-            scale_bits: self.env.scale.to_bits(),
-            turn_len: self.paint.turn_scratch.len(),
-            nodes_gen: self.tree.nodes_gen(),
-        }
-    }
-
-    #[inline]
-    fn conservative_hit_rect(&self, id: NodeId, r: [f32; 4]) -> [f32; 4] {
-        let Some(&i) = self.tree.node_index.get(&id) else { return r };
-        let Some(t) = self.turn_of(i) else { return r };
-        conservative_turned_bbox(t, r, self.env.scale)
-    }
-
-    fn ensure_grid<T>(&self, kind: GridKind, slice: &[T], mut entry_of: impl FnMut(&T) -> (NodeId, [f32; 4])) {
-        let stamp = self.grid_stamp(slice);
-        let fresh = self.hit.grids.borrow().as_deref().is_some_and(|g| g.get(kind).is_fresh(stamp));
-        if fresh {
-            return;
-        }
-        let (vw, vh) = self.viewport;
-        let turned = !self.paint.turn_scratch.is_empty();
-        let mut slot = self.hit.grids.borrow_mut();
-        let grids = slot.get_or_insert_with(|| Box::new(HitGrids::default()));
-        let grid = grids.get_mut(kind);
-        if !turned {
-            grid.rebuild(stamp, vw, vh, slice.len(), |idx| entry_of(&slice[idx]).1);
-        } else {
-            grid.rebuild(stamp, vw, vh, slice.len(), |idx| {
-                let (id, r) = entry_of(&slice[idx]);
-                self.conservative_hit_rect(id, r)
-            });
-        }
-    }
-
-    /// Walks `hits` matching `(x, y)` in reverse paint order, returning the first `Some(T)`.
-    #[inline]
-    pub(in crate::runtime) fn find_hit_at<T>(&self, x: f32, y: f32, mut f: impl FnMut(NodeId, [f32; 4]) -> Option<T>) -> Option<T> {
-        if self.paint.has_active_retained_layers() { return self.find_hit_with_presented(x, y, |_, id, r| f(id, r)); }
-        let slice = &self.hit.hits;
-        if !self.should_use_grid(slice.len(), x, y) {
-            return slice.iter().rev().find_map(|&(id, r)| f(id, r));
-        }
-        self.ensure_grid(GridKind::Hits, slice, |&e| e);
-        let borrow = self.hit.grids.borrow();
-        let Some(slices) = borrow.as_deref().and_then(|g| g.hits.query_slices(x, y)) else {
-            drop(borrow);
-            return slice.iter().rev().find_map(|&(id, r)| f(id, r));
-        };
-        let mut cur = RevCursor::Grid(slices);
-        while let Some(idx) = cur.next() {
-            let (id, r) = slice[idx];
-            if let Some(out) = f(id, r) {
-                return Some(out);
-            }
-        }
-        None
-    }
-
-    /// Walks `hits` matching `(x, y)` in reverse paint order with each entry's index.
-    #[inline]
-    fn find_hit_index_at<T>(&self, x: f32, y: f32, mut f: impl FnMut(usize, NodeId, [f32; 4]) -> Option<T>) -> Option<T> {
-        if self.paint.has_active_retained_layers() { return self.find_hit_with_presented(x, y, f); }
-        let slice = &self.hit.hits;
-        if !self.should_use_grid(slice.len(), x, y) {
-            return slice.iter().enumerate().rev().find_map(|(k, &(id, r))| f(k, id, r));
-        }
-        self.ensure_grid(GridKind::Hits, slice, |&e| e);
-        let borrow = self.hit.grids.borrow();
-        let Some(slices) = borrow.as_deref().and_then(|g| g.hits.query_slices(x, y)) else {
-            drop(borrow);
-            return slice.iter().enumerate().rev().find_map(|(k, &(id, r))| f(k, id, r));
-        };
-        let mut cur = RevCursor::Grid(slices);
-        while let Some(idx) = cur.next() {
-            let (id, r) = slice[idx];
-            if let Some(out) = f(idx, id, r) {
-                return Some(out);
-            }
-        }
-        None
-    }
-
-    /// Topmost hit `NodeId` containing `(x, y)`.
-    #[inline]
-    pub(in crate::runtime) fn top_hit_id_at(&self, x: f32, y: f32) -> Option<NodeId> {
-        self.find_hit_at(x, y, |id, r| self.hit_contains(id, r, x, y).then_some(id))
-    }
-
-    /// Index and `NodeId` of the topmost hit containing `(x, y)`.
-    #[inline]
-    pub(in crate::runtime) fn top_hit_index_at(&self, x: f32, y: f32) -> Option<(usize, NodeId)> {
-        self.find_hit_index_at(x, y, |k, id, r| self.hit_contains(id, r, x, y).then_some((k, id)))
-    }
-
-    /// Visits `hits` candidates at `(x, y)` in reverse paint order until `Break`.
-    #[inline]
-    pub(super) fn for_each_hit_rev_at(&self, x: f32, y: f32, mut f: impl FnMut(NodeId, [f32; 4]) -> ControlFlow<()>) {
-        if self.paint.has_active_retained_layers() { self.for_each_hit_rev_with_presented(x, y, f); return; }
-        let slice = &self.hit.hits;
-        if !self.should_use_grid(slice.len(), x, y) {
-            for &(id, r) in slice.iter().rev() {
-                if f(id, r).is_break() { break; }
-            }
-            return;
-        }
-        self.ensure_grid(GridKind::Hits, slice, |&e| e);
-        let borrow = self.hit.grids.borrow();
-        let Some(slices) = borrow.as_deref().and_then(|g| g.hits.query_slices(x, y)) else {
-            drop(borrow);
-            for &(id, r) in slice.iter().rev() {
-                if f(id, r).is_break() { break; }
-            }
-            return;
-        };
-        let mut cur = RevCursor::Grid(slices);
-        while let Some(idx) = cur.next() {
-            let (id, r) = slice[idx];
-            if f(id, r).is_break() { break; }
-        }
-    }
-
-    /// Visits `hits` candidates at `(x, y)` in ascending paint order.
-    #[inline]
-    pub(super) fn for_each_hit_at(&self, x: f32, y: f32, mut f: impl FnMut(NodeId, [f32; 4])) {
-        if self.paint.has_active_retained_layers() { self.for_each_hit_with_presented(x, y, f); return; }
-        let slice = &self.hit.hits;
-        if !self.should_use_grid(slice.len(), x, y) {
-            for &(id, r) in slice {
-                f(id, r);
-            }
-            return;
-        }
-        self.ensure_grid(GridKind::Hits, slice, |&e| e);
-        let borrow = self.hit.grids.borrow();
-        let Some(mut slices) = borrow.as_deref().and_then(|g| g.hits.query_slices(x, y)) else {
-            drop(borrow);
-            for &(id, r) in slice {
-                f(id, r);
-            }
-            return;
-        };
-        while let Some(idx) = pop_min(&mut slices) {
-            let (id, r) = slice[idx];
-            f(id, r);
-        }
-    }
-
-    /// Walks `wheel_hits` matching `(x, y)` in reverse paint order, returning the first `Some(T)`.
-    #[inline]
-    pub(in crate::runtime) fn find_wheel_hit_at<T>(&self, x: f32, y: f32, mut f: impl FnMut(NodeId, [f32; 4]) -> Option<T>) -> Option<T> {
-        if self.paint.has_active_retained_layers() { return self.find_wheel_hit_with_presented(x, y, f); }
-        let slice = &self.hit.wheel_hits;
-        if !self.should_use_grid(slice.len(), x, y) {
-            return slice.iter().rev().find_map(|&(id, r)| f(id, r));
-        }
-        self.ensure_grid(GridKind::Wheel, slice, |&e| e);
-        let borrow = self.hit.grids.borrow();
-        let Some(slices) = borrow.as_deref().and_then(|g| g.wheel.query_slices(x, y)) else {
-            drop(borrow);
-            return slice.iter().rev().find_map(|&(id, r)| f(id, r));
-        };
-        let mut cur = RevCursor::Grid(slices);
-        while let Some(idx) = cur.next() {
-            let (id, r) = slice[idx];
-            if let Some(out) = f(id, r) {
-                return Some(out);
-            }
-        }
-        None
-    }
-
-    /// Topmost `help_hits` entry at `(x, y)` satisfying `contains`.
-    #[inline]
-    pub(in crate::runtime) fn top_help_at(
-        &self,
-        x: f32,
-        y: f32,
-        mut contains: impl FnMut(NodeId, [f32; 4], Option<usize>) -> bool,
-    ) -> Option<(NodeId, usize, Option<usize>)> {
-        if self.paint.has_active_retained_layers() { return self.top_help_with_presented(x, y, contains); }
-        let slice = &self.hit.help_hits;
-        if !self.should_use_grid(slice.len(), x, y) {
-            return slice.iter().rev()
-                .find(|&&(id, r, _, link)| contains(id, r, link))
-                .map(|&(id, _, seq, link)| (id, seq, link));
-        }
-        self.ensure_grid(GridKind::Help, slice, |&(id, r, _, _)| (id, r));
-        let borrow = self.hit.grids.borrow();
-        let Some(slices) = borrow.as_deref().and_then(|g| g.help.query_slices(x, y)) else {
-            drop(borrow);
-            return slice.iter().rev()
-                .find(|&&(id, r, _, link)| contains(id, r, link))
-                .map(|&(id, _, seq, link)| (id, seq, link));
-        };
-        let mut cur = RevCursor::Grid(slices);
-        while let Some(idx) = cur.next() {
-            let (id, r, seq, link) = slice[idx];
-            if contains(id, r, link) {
-                return Some((id, seq, link));
-            }
-        }
-        None
-    }
-
-    /// Walks `drop_hits` matching `(x, y)` in reverse paint order, returning the first `Some(T)`.
-    #[inline]
-    pub(in crate::runtime) fn find_drop_hit_at<T>(&self, x: f32, y: f32, mut f: impl FnMut(NodeId, [f32; 4], usize) -> Option<T>) -> Option<T> {
-        let slice = &self.hit.drop_hits;
-        if !self.should_use_grid(slice.len(), x, y) {
-            return slice.iter().rev().find_map(|&(id, r, seq)| f(id, r, seq));
-        }
-        self.ensure_grid(GridKind::Drops, slice, |&(id, r, _)| (id, r));
-        let borrow = self.hit.grids.borrow();
-        let Some(slices) = borrow.as_deref().and_then(|g| g.drops.query_slices(x, y)) else {
-            drop(borrow);
-            return slice.iter().rev().find_map(|&(id, r, seq)| f(id, r, seq));
-        };
-        let mut cur = RevCursor::Grid(slices);
-        while let Some(idx) = cur.next() {
-            let (id, r, seq) = slice[idx];
-            if let Some(out) = f(id, r, seq) {
-                return Some(out);
-            }
-        }
-        None
-    }
-
-    /// Visits `drop_hits` candidates at `(x, y)` in reverse paint order.
-    #[inline]
-    fn for_each_drop_hit_rev_at(&self, x: f32, y: f32, mut f: impl FnMut(NodeId, [f32; 4])) {
-        let slice = &self.hit.drop_hits;
-        if !self.should_use_grid(slice.len(), x, y) {
-            for &(id, r, _) in slice.iter().rev() {
-                f(id, r);
-            }
-            return;
-        }
-        self.ensure_grid(GridKind::Drops, slice, |&(id, r, _)| (id, r));
-        let borrow = self.hit.grids.borrow();
-        let Some(slices) = borrow.as_deref().and_then(|g| g.drops.query_slices(x, y)) else {
-            drop(borrow);
-            for &(id, r, _) in slice.iter().rev() {
-                f(id, r);
-            }
-            return;
-        };
-        let mut cur = RevCursor::Grid(slices);
-        while let Some(idx) = cur.next() {
-            let (id, r, _) = slice[idx];
-            f(id, r);
-        }
-    }
-
-    /// Topmost resolved hit or drop zone at `(x, y)`: whichever painted later wins.
-    #[inline]
-    pub(in crate::runtime) fn top_drop_or_hit_at(
-        &self,
-        x: f32,
-        y: f32,
-        mut resolve: impl FnMut(NodeId) -> Option<usize>,
-    ) -> Option<usize> {
-        let hit = self.find_hit_index_at(x, y, |k, id, r| {
-            self.hit_contains(id, r, x, y).then(|| resolve(id)).flatten().map(|i| (k, i))
-        });
-        let zone = self.find_drop_hit_at(x, y, |id, r, seq| {
-            self.hit_contains(id, r, x, y).then(|| resolve(id)).flatten().map(|i| (self.unified_drop_seq(seq), i))
-        });
-        match (hit, zone) {
-            (Some((k, h)), Some((seq, z))) => Some(if k >= seq { h } else { z }),
-            (h, z) => h.or(z).map(|(_, i)| i),
-        }
-    }
-
-    /// Every resolved hit and/or drop target at `(x, y)`, topmost first in paint order, with each
-    /// node listed once even when it has multiple hit rects or appears in both lists.
-    pub(in crate::runtime) fn collect_hits_at(
-        &self,
-        x: f32,
-        y: f32,
-        interactive: bool,
-        drop_targets: bool,
-        mut resolve: impl FnMut(NodeId) -> Option<usize>,
-        out: &mut Vec<usize>,
-    ) {
-        let mut seen = HashSet::default();
-        let mut push = |id: NodeId, r: [f32; 4]| {
-            if self.hit_contains(id, r, x, y)
-                && let Some(i) = resolve(id)
-                && seen.insert(i)
-            {
-                out.push(i);
-            }
-        };
-        match (interactive, drop_targets) {
-            (true, false) => {
-                self.for_each_hit_rev_at(x, y, |id, r| {
-                    push(id, r);
-                    ControlFlow::Continue(())
-                });
-            }
-            (false, true) => {
-                self.for_each_drop_hit_rev_at(x, y, |id, r| push(id, r));
-            }
-            (true, true) => {
-                if self.paint.has_active_retained_layers() { self.collect_hits_both_with_presented(x, y, resolve, out); return; }
-                let use_h = self.should_use_grid(self.hit.hits.len(), x, y);
-                let use_d = self.should_use_grid(self.hit.drop_hits.len(), x, y);
-                if use_h {
-                    self.ensure_grid(GridKind::Hits, &self.hit.hits, |&e| e);
-                }
-                if use_d {
-                    self.ensure_grid(GridKind::Drops, &self.hit.drop_hits, |&(id, r, _)| (id, r));
-                }
-                let borrow = self.hit.grids.borrow();
-                let mut hc = if use_h
-                    && let Some(s) = borrow.as_deref().and_then(|g| g.hits.query_slices(x, y))
-                {
-                    RevCursor::Grid(s)
-                } else {
-                    RevCursor::Full(self.hit.hits.len())
-                };
-                let mut dc = if use_d
-                    && let Some(s) = borrow.as_deref().and_then(|g| g.drops.query_slices(x, y))
-                {
-                    RevCursor::Grid(s)
-                } else {
-                    RevCursor::Full(self.hit.drop_hits.len())
-                };
-                let mut next_h = hc.next();
-                let mut next_d = dc.next();
-                while next_h.is_some() || next_d.is_some() {
-                    let take_hit = match (next_h, next_d) {
-                        (Some(hi), Some(di)) => hi >= self.hit.drop_hits[di].2,
-                        (Some(_), None) => true,
-                        (None, Some(_)) => false,
-                        (None, None) => break,
-                    };
-                    if take_hit {
-                        if let Some(hi) = next_h {
-                            let (id, r) = self.hit.hits[hi];
-                            push(id, r);
-                        }
-                        next_h = hc.next();
-                    } else {
-                        if let Some(di) = next_d {
-                            let (id, r, _) = self.hit.drop_hits[di];
-                            push(id, r);
-                        }
-                        next_d = dc.next();
-                    }
-                }
-            }
-            (false, false) => {}
-        }
-    }
-
-    /// Whether `id` has a hit rect containing `(x, y)` this frame.
-    #[inline]
-    pub(in crate::runtime) fn node_in_hits_at(&self, id: NodeId, x: f32, y: f32) -> bool {
-        self.find_hit_at(x, y, |hid, r| (hid == id && self.hit_contains(hid, r, x, y)).then_some(())).is_some()
-    }
-
-    /// Whether `id` has a drop-target hit rect containing `(x, y)` this frame.
-    #[inline]
-    pub(in crate::runtime) fn node_in_drop_hits_at(&self, id: NodeId, x: f32, y: f32) -> bool {
-        self.find_drop_hit_at(x, y, |hid, r, _| (hid == id && self.hit_contains(hid, r, x, y)).then_some(())).is_some()
-    }
-
-    /// Whether `id` has any hit rects this frame, and if so whether any contains `(x, y)`.
-    #[inline]
-    pub(in crate::runtime) fn has_node_hit_at(&self, id: NodeId, x: f32, y: f32) -> Option<bool> {
-        if let Some(hit) = self.has_retained_node_hit_at(id, x, y) { return Some(hit); }
-        if self.node_in_hits_at(id, x, y) {
-            return Some(true);
-        }
-        let slice = &self.hit.hits;
-        if slice.len() < GRID_THRESHOLD {
-            return slice.iter().any(|&(hid, _)| hid == id).then_some(false);
-        }
-        let stamp = (self.hit.grid_seq(), slice.len(), slice.as_ptr().cast());
-        let needs_rebuild = self.hit.grids.borrow().as_deref()
-            .is_none_or(|g| g.present_hits.stamp != Some(stamp));
-        if needs_rebuild {
-            let mut slot = self.hit.grids.borrow_mut();
-            let grids = slot.get_or_insert_with(|| Box::new(HitGrids::default()));
-            grids.present_hits.ids.clear();
-            grids.present_hits.ids.extend(slice.iter().map(|&(hid, _)| hid));
-            grids.present_hits.stamp = Some(stamp);
-        }
-        let borrow = self.hit.grids.borrow();
-        borrow.as_deref()
-            .is_some_and(|g| g.present_hits.ids.contains(&id))
-            .then_some(false)
     }
 }

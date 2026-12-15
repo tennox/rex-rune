@@ -258,16 +258,15 @@ fn sub_texel_and_degenerate_image_never_panics() {
     // Build an image atlas page with a distinct neighbour colour (red) around a blue 4x4 slot at
     // (4, 4) so any sub-texel clamp that reads `lo - 1` would visibly bleed red instead of blue.
     let mut images = ImageAtlas::default();
-    let probe = crate::pixels::Pixels::new();
-    probe.set(16, 16, [255, 0, 0, 255].repeat(16 * 16));
-    let placed = images.place(&probe, [16.0, 16.0]).expect("places image");
-    let page = &mut images.pages[placed.page];
+    let mut rgba = [255u8, 0, 0, 255].repeat(16 * 16);
     for y in 4..8 {
         for x in 4..8 {
-            let at = ((placed.rect[1] + y) * page.width + (placed.rect[0] + x)) as usize * 4;
-            page.data[at..at + 4].copy_from_slice(&[0, 64, 240, 255]);
+            let at = (y * 16 + x) * 4;
+            rgba[at..at + 4].copy_from_slice(&[0, 64, 240, 255]);
         }
     }
+    let probe = crate::pixels::Pixels::from_rgba(16, 16, rgba);
+    let placed = images.place(&probe, [16.0, 16.0]).expect("places image");
     let ox = (placed.rect[0] + 4) as f32;
     let oy = (placed.rect[1] + 4) as f32;
 
@@ -332,7 +331,7 @@ fn sub_texel_and_degenerate_image_never_panics() {
         paint(&scene, &mut Target::new(&mut buf, w, h), 1).expect("CPU paints degenerate image");
         assert_eq!(buf, clear_buf, "degenerate image rect={rect:?} uv={uv:?} should draw nothing");
         // Also exercise `shade::image` directly for inputs `pixel_bounds` skips (like zero rect).
-        let img = super::super::Image { width: images.pages[placed.page].width, data: std::borrow::Cow::Borrowed(&images.pages[placed.page].data), dirty: None };
+        let img = super::super::Image::untracked(images.pages[placed.page].width, std::borrow::Cow::Borrowed(images.pages[placed.page].data()));
         assert_eq!(image(&inst, &img, [8.5, 8.5]), [0.0; 4], "shade::image rect={rect:?} uv={uv:?}");
     }
 
@@ -650,7 +649,7 @@ fn pixels_wrap_extend_repeat_mirror_match_gpu_byte_for_byte() {
     assert!(p_mask.premultiplied);
 
     // Degenerate wrap borders return transparent without panicking.
-    let page = crate::render::cpu_boot::Image { width: images.pages[p_tile.page].width, data: std::borrow::Cow::Borrowed(&images.pages[p_tile.page].data), dirty: None };
+    let page = crate::render::cpu_boot::Image::untracked(images.pages[p_tile.page].width, std::borrow::Cow::Borrowed(images.pages[p_tile.page].data()));
     for bad_border in [[0.0, 0.0, 0.0, 16.0], [0.0, 0.0, -8.0, 16.0], [f32::NAN, 0.0, 16.0, 16.0]] {
         let bad = Instance {
             rect: [0.0, 0.0, 16.0, 16.0],
@@ -822,7 +821,7 @@ fn premultiplied_and_tinted_bilinear_fractional_rects_match_gpu_without_atlas_bl
     let tint = crate::color::Color { r: 0.2, g: 0.75, b: 0.95, a: 0.9 }.premul_srgb(1.0);
     let instances = [
         // Fractional origin and extent (mirroring 188.33 pt @ 3x waterfall tile geometry):
-        // hits hardware single-tap textureSampleLevel without integer alignment.
+        // sRGB-encoded bilinear clamped to the slot's own texels without integer alignment.
         Instance {
             rect: [4.25, 4.75, 23.75, 23.5],
             radii: [3.0; 4],
@@ -834,7 +833,7 @@ fn premultiplied_and_tinted_bilinear_fractional_rects_match_gpu_without_atlas_bl
             fade: [0; 4],
         },
         // Tinted straight-alpha mask at fractional origin/extent: hits hardware textureSampleLevel
-        // and skips image_encode entirely.
+        // for linear alpha interpolation without sRGB encoding.
         Instance {
             rect: [34.5, 6.25, 24.25, 22.75],
             radii: [0.0; 4],
@@ -845,7 +844,7 @@ fn premultiplied_and_tinted_bilinear_fractional_rects_match_gpu_without_atlas_bl
             clip: NO_CLIP,
             fade: [0; 4],
         },
-        // Premultiplied Extend wrap mode: hits hardware textureSampleLevel clamped to slot edges.
+        // Premultiplied Extend wrap mode: sRGB-encoded bilinear clamped to slot edges.
         Instance {
             rect: [64.0, 6.0, 26.0, 26.0],
             radii: [0.0; 4],
@@ -888,4 +887,49 @@ fn premultiplied_and_tinted_bilinear_fractional_rects_match_gpu_without_atlas_bl
     let d = drift(Pixels::bgra(&cpu_px, w, h, w as usize * 4), Pixels::bgra(&gpu_px, w, h, w as usize * 4));
     assert_eq!(d.over_two, 0, "fractional premul/tint CPU/GPU drift: {d:?}");
     assert!(d.max <= 2, "fractional premul/tint CPU/GPU max diff > 2: {d:?}");
+}
+
+#[test]
+fn clip_alpha_rejects_empty_and_inverted_fractional_clips() {
+    use crate::render::{KIND_RECT, pack_fade};
+
+    let make = |clip: [f32; 4], soft: bool, rounded: bool| {
+        let mut inst = Instance {
+            rect: [0.0, 0.0, 64.0, 64.0],
+            radii: [0.0; 4],
+            fill: [1.0, 0.0, 0.0, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip,
+            fade: [0; 4],
+        };
+        if soft {
+            inst.fade = pack_fade([4.0; 4], clip, clip);
+        }
+        if rounded {
+            inst.round_clip_corners([6.0; 4]);
+        }
+        Clip::of(&inst)
+    };
+
+    for clip in [
+        [10.4, 20.4, 10.4, 20.4],
+        [10.4, 20.6, 10.4, 50.0],
+        [10.6, 20.4, 10.4, 50.0],
+    ] {
+        for (soft, rounded) in [(false, false), (true, false), (false, true)] {
+            let c = make(clip, soft, rounded);
+            for p in [[10.4, 20.4], [10.5, 20.5], [10.5, 30.5]] {
+                assert_eq!(
+                    c.alpha(p),
+                    0.0,
+                    "empty/inverted clip {clip:?} (soft={soft}, rounded={rounded}) must have 0 alpha at {p:?}"
+                );
+            }
+        }
+    }
+
+    let sub = make([10.4, 20.4, 10.6, 20.6], false, false);
+    assert!(sub.alpha([10.5, 20.5]) > 0.0, "non-empty subpixel clip must retain positive coverage");
 }

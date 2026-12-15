@@ -9,6 +9,7 @@ mod bindings;
 mod commands;
 mod compatibility;
 mod copy_mode;
+mod cursor_blink;
 mod dialogs;
 mod directory;
 mod discover;
@@ -25,6 +26,7 @@ mod font_picker;
 mod font_size;
 mod fonts;
 mod help;
+mod home;
 mod input;
 mod integrations;
 mod keycaps;
@@ -53,6 +55,7 @@ mod program_resume;
 mod prompts;
 mod recorder;
 mod remote;
+mod rex_config;
 mod select_copy;
 mod settings_kit;
 mod settings_nav;
@@ -69,9 +72,12 @@ mod ssh_install;
 mod ssh_setup;
 mod stats;
 mod tab_icons;
+mod tab_rail;
 mod tabs;
 mod term;
+mod terminal_list;
 mod terminal_page;
+mod terminals;
 mod theme;
 mod title_row;
 mod titles;
@@ -131,6 +137,7 @@ fn resize_band(e: ResizeEdge) -> El {
 
 pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     set_palette(s.chrome.palette.clone());
+    theme::set_see_through(s.background_opacity() < 1.);
     let scale = s.ui_scale();
     let viewport = s.viewport.map(|v| v / scale);
     let maximized = cx.is_maximized();
@@ -138,6 +145,8 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     let insets = cx.chrome_insets();
     s.window_state
         .set(window_controls::WindowState::of(cx, maximized));
+    // The poll that steps the cursor's blink has no view context to ask.
+    s.cursor_blink.reduced_motion.set(cx.is_reduced_motion());
     if s.unified_title {
         // The title row grows with the interface zoom, and the traffic lights stay centred in it.
         cx.titlebar_height(platform::chrome::TITLE_ROW * scale);
@@ -149,15 +158,29 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
             .child(sidebar::sidebar_edge(s));
     }
     // Device pixels per point, so terminal box drawing lands on whole pixels.
-    body = body.child(panes::area(s, cx.env().scale * scale));
+    let mut toasts = dialogs::toasts(s, viewport);
+    body = body.child(panes::area(s, cx.env().scale * scale, &mut toasts));
+    // A floating window only: one that is maximized, full screen or tiled against an edge
+    // stays square, as does one whose corners the desktop would show as black.
+    let rounded = s.rounds_window()
+        && !maximized
+        && !full_screen
+        && !cx.tiled_edges().is_some_and(|edges| edges.any());
+    // Below 1 only where the desktop can show what is behind the window.
+    let opacity = s.background_opacity();
     let mut root = el()
         .key("root")
         .absolute(0., 0.)
         .size(viewport[0], viewport[1])
         .origin(0., 0.)
         .scale(scale)
-        .scale_motion(STILL)
-        .fill(rgb(ground()));
+        .scale_motion(STILL);
+    // A rounded window paints the ground once, on the element that is clipped: a second
+    // fill under the same curve would make its antialiased edge more opaque. So does a
+    // translucent one, where a second fill would make the ground more opaque.
+    if !rounded && opacity >= 1. {
+        root = root.fill(rgb(ground()));
+    }
     root = root.child(
         col()
             .absolute(0., 0.)
@@ -172,7 +195,9 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
             toolbar::toolbar(s)
         }
     };
-    if toolbar_reveal::shows_title_strip(s) {
+    if toolbar_reveal::shows_title_strip(s)
+        && toolbar_reveal::placement(s) == toolbar_reveal::Placement::None
+    {
         root = root.child(title_row::title_strip(s).absolute(0., 0.));
     }
     root = match toolbar_reveal::placement(s) {
@@ -181,11 +206,21 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         // The title strip draws them.
         toolbar_reveal::Placement::None if toolbar_reveal::shows_title_strip(s) => root,
         toolbar_reveal::Placement::None => {
-            root.children(toolbar::floating_status(s).map(toolbar_reveal::sequence_float))
+            root.children(toolbar::floating_status(s).map(|status| {
+                let status = if let Some(stack) = &toasts
+                    && s.settings.notice_position == rex_rune::settings::NoticePosition::TopRight
+                {
+                    status.max_w(stack.status_room())
+                } else {
+                    status
+                };
+                s.rearrange
+                    .measure_status(toolbar_reveal::sequence_float(status))
+            }))
         }
     };
-    if let Some(toasts) = dialogs::toasts(s) {
-        root = root.child(toasts);
+    if let Some(toasts) = toasts {
+        root = root.child(toasts.place(s, viewport));
     }
     let open = match &s.panel {
         Some(panel) if matches!(panel.kind, panel::PanelKind::Fonts(_)) => {
@@ -256,7 +291,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         .on_window_focus(|s: &mut Workspace, focused, _| s.window_focus(focused))
         .w_full()
         .h_full()
-        .fill(rgb(ground()))
+        .fill(rgb(ground()).alpha(opacity))
         .on_layout(move |s: &mut Workspace, r| {
             s.window_resized([r[2], r[3]], maximized, full_screen)
         })
@@ -273,6 +308,13 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                 })
         }))
         .child(root);
+    if rounded {
+        // Outside the interface zoom, so the radius is in window points. The resize bands
+        // are added after this and stay rectangular.
+        window = window
+            .continuous_corners()
+            .clip_rounded(platform::chrome::WINDOW_RADIUS);
+    }
     let hover =
         s.settings.interface.toolbar == rex_rune::settings::interface::ToolbarBehavior::OnHover;
     if hover {
@@ -323,6 +365,10 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     if let Some(delay) = next_activity {
         tx.wake_after(delay);
     }
+    let (terminals_changed, next_terminal) = s.poll_terminal_list(now);
+    if let Some(delay) = next_terminal {
+        tx.wake_after(delay);
+    }
     let (server_changed, next_server) = s.refresh_server_at(now);
     if let Some(delay) = next_server {
         tx.wake_after(delay);
@@ -335,7 +381,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     let settings_changed = s.poll_settings(now, tx);
     let prompts_changed = s.poll_prompts(now, tx);
     let focus_history_changed = s.poll_focus_history(now, tx);
-    let toolbar_changed = toolbar_reveal::poll(s, clock);
+    let toolbar_changed = toolbar_reveal::poll(s, clock) | s.poll_cursor_blink(clock, tx);
     let mut changed = s.poll_navigation(now, tx)
         || remote_changed
         || updates_changed
@@ -344,13 +390,17 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         || focus_history_changed
         || toolbar_changed
         || activity_changed
+        || terminals_changed
         || server_changed
         || appearance_changed;
     changed |= s.sync_rearrange() | s.end_switcher_drag_outside(tx);
     if let Some(panel) = &mut s.panel
         && std::mem::take(&mut panel.reveal)
     {
-        tx.scroll_into_view(format!("entry:{}", panel.selected));
+        tx.scroll_into_view(panel.entry_key(
+            panel.selected,
+            panel.row.as_ref().map(|(_, id)| id.as_str()),
+        ));
         changed = true;
     }
     // Reveal the active tab after selection, resize, sidebar and window-button changes, and
@@ -374,6 +424,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         s.last_tab = reveal;
         changed = true;
     }
+    changed |= s.reveal_slot_tabs(tx);
     if s.expire_notices() {
         changed = true;
     }
@@ -464,6 +515,7 @@ pub fn run(
         None => Settings::load_default()?,
     };
     let size = options.startup_size(&settings);
+    let transparent = workspace::transparent_window(&settings, options.background_opacity);
     let (family, fallbacks) = options.fonts(&settings);
     let fonts = fonts::launch(family, fallbacks);
     // Before any window exists: Rune keeps the first id it is given.
@@ -497,17 +549,29 @@ pub fn run(
         });
     });
     let terminal = fonts.terminal;
-    let stand_in = fonts.stand_in;
     let restart_request = exit::Target::default();
     let sounds = sounds::Sounds::default();
-    exit::arm(sounds.shutdown(), restart_request.clone(), restart);
+    let coord = if cfg!(test) {
+        rex_rune::notify_coord::Coordinator::isolated()
+    } else {
+        rex_rune::notify_coord::Coordinator::runtime()
+    };
+    exit::arm(
+        sounds.shutdown(),
+        coord.clone(),
+        restart_request.clone(),
+        restart,
+    );
     let mut app = app
         .init(move || {
             let mut workspace = Workspace::new(options, settings, path, handle, terminal);
-            workspace.stand_in_family = stand_in;
+            workspace.fonts.drawn_in(&fonts);
             workspace.restart = restart_request;
             workspace.sounds = sounds;
+            workspace.notify_coord = coord;
+            workspace.sync_presence();
             workspace.font_catalog();
+            workspace.check_compositing();
             match recovery_notice {
                 Some(StartupNotice::Error(notice)) => workspace.notify(notice),
                 Some(StartupNotice::Info(notice)) => workspace.inform(notice),
@@ -521,6 +585,7 @@ pub fn run(
         .window_options(
             rune::WindowOptions::default()
                 .borderless(platform::chrome::OWN_FRAME)
+                .transparent(transparent)
                 .min_size((640., 480.)),
         )
         .on_ime(input::on_ime)

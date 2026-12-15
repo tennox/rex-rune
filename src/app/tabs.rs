@@ -10,7 +10,10 @@ use super::{
     workspace::{Hold, Workspace},
 };
 use rex_rune::{
-    connection::{DEFAULT_TAB_LABEL, HostCommand, HumanClose, quiet_close::Closing},
+    connection::{
+        DEFAULT_TAB_LABEL, HostCommand, HumanClose, LayoutDrop, TRANSFER_WINDOW_MIN_API_REVISION,
+        quiet_close::Closing,
+    },
     settings::MutedTab,
 };
 use rexrs::api::session;
@@ -160,8 +163,60 @@ impl Workspace {
         self.current_tab(self.model().window()?.window_id.as_deref()?)
     }
 
-    /// The toolbar element of the tab on screen (its pill or its pin) and its place in the
-    /// order, so the toolbar reveals it again after it moves.
+    /// Step in this host's session order, never across hosts or around the ends.
+    /// Resolve the foreground tab again when a shortcut or Commands runs the move.
+    pub(super) fn tab_transfer(
+        &self,
+        direction: isize,
+    ) -> Result<session::TransferWindow, &'static str> {
+        let model = self.model();
+        if !model.connected {
+            return Err("Host disconnected");
+        }
+        if !model
+            .protocol
+            .api_revision_at_least(TRANSFER_WINDOW_MIN_API_REVISION)
+        {
+            return Err("Requires Rex Server API 22 or later");
+        }
+        let tab = self.active_tab().ok_or("No tab to move")?;
+        let index = model
+            .sessions
+            .iter()
+            .position(|s| s.session_id == tab.session)
+            .ok_or("Session no longer available")?;
+        let to = index
+            .checked_add_signed(direction)
+            .and_then(|i| model.sessions.get(i))
+            .ok_or(if direction < 0 {
+                "No previous session"
+            } else {
+                "No next session"
+            })?;
+        Ok(session::TransferWindow::new(
+            tab.session,
+            tab.window,
+            &to.session_id,
+        ))
+    }
+
+    pub(super) fn transfer_tab(&mut self, direction: isize) {
+        // Like a drop on a session row: append, leave focus alone and let the
+        // refreshed views choose the tab left on screen.
+        match self.tab_transfer(direction) {
+            Ok(request) => self.send(
+                self.active,
+                HostCommand::LayoutDrop {
+                    epoch: self.model().connection_epoch,
+                    operation: LayoutDrop::TransferWindow(request),
+                },
+            ),
+            Err(reason) => self.warn(reason),
+        }
+    }
+
+    /// Reveal the tab on screen after navigation. In By state the full identity
+    /// matters: two machines can have tabs with the same window ID.
     pub fn active_tab_place(&self) -> Option<(String, usize)> {
         let model = self.model();
         let view = model.view()?;
@@ -171,6 +226,10 @@ impl Workspace {
         } else {
             model.active_window_id(session)?.to_owned()
         };
+        if self.by_state() {
+            let key = super::terminals::terminal_key(self.hosts[self.active].id, session, &id);
+            return Some((key, 0));
+        }
         if let Some(position) = self.shown_pin_index(self.active, session, &id) {
             return Some((format!("pinned-tab:{position}"), position));
         }
@@ -179,7 +238,10 @@ impl Workspace {
             .iter()
             .position(|w| w.window_id.as_ref() == Some(&id))
             .unwrap_or(0);
-        Some((format!("tab:{id}"), place))
+        if self.sidebar_tabs() {
+            return Some((format!("sidebar-tab:{}:{session}:{id}", self.active), place));
+        }
+        (!self.slots.in_workspace()).then(|| (format!("tab:{id}"), place))
     }
 
     /// Next tab (`direction` 1) or previous tab (-1) in the session on screen, stopping at the
@@ -327,7 +389,9 @@ impl Workspace {
         let key = (host_id, target.window.clone());
         self.unseen_done.remove(&key);
         self.unseen_bells.remove(&key);
+        self.sync_presence();
         if muted {
+            self.dismiss_shared_tab(target.host, &target.session, &target.window);
             self.close_tab_notification(super::notify::NoteTarget {
                 host: host_id,
                 session: target.session.clone(),
@@ -373,7 +437,7 @@ impl Workspace {
             .is_some_and(|t| t.host == index && self.tab_order(t).is_none())
         {
             self.close_panel(tx);
-            self.inform("That tab is no longer available.");
+            self.warn("That tab is no longer available.");
         }
     }
 
@@ -387,7 +451,7 @@ impl Workspace {
             .tab_order(target)
             .map_or((0, 0), |(place, order)| (place, order.len()));
         // The menu is the tab's own, so its rows needn't say "tab" to fit their shortcuts.
-        let (left, right) = if self.sidebar_tabs() {
+        let (left, right) = if self.sidebar_tabs() && !self.by_state() {
             ("Move up", "Move down")
         } else {
             ("Move left", "Move right")
@@ -497,7 +561,7 @@ impl Workspace {
     /// Commands' names for the moves: tabs run left to right in the toolbar and top to
     /// bottom in the sidebar.
     fn move_labels(&self) -> (&'static str, &'static str) {
-        if self.sidebar_tabs() {
+        if self.sidebar_tabs() && !self.by_state() {
             ("Move tab up", "Move tab down")
         } else {
             ("Move tab left", "Move tab right")
@@ -566,7 +630,7 @@ impl Workspace {
             if self.panel.is_some() {
                 self.close_panel(tx);
             }
-            self.inform("That tab is no longer available.");
+            self.warn("That tab is no longer available.");
             return;
         };
         let host = self.settings.hosts[target.host].label.clone();
@@ -700,15 +764,7 @@ impl Workspace {
     pub(super) fn confirmed_tab_close(&mut self, target: &TabTarget, payload: Value, hold: Hold) {
         let close = |s: &mut Self, mut payload: Value| {
             payload["session_id"] = json!(target.session);
-            s.send(
-                target.host,
-                HostCommand::Close {
-                    kind: HumanClose::Tab,
-                    payload,
-                    epoch: hold.epoch,
-                    undo_for_secs: hold.undo_for_secs,
-                },
-            );
+            s.send_close(target.host, HumanClose::Tab, payload, hold);
         };
         let Some(named) = payload.get("window_ids").and_then(Value::as_array) else {
             close(self, payload);

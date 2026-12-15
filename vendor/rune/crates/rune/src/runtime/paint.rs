@@ -7,7 +7,7 @@ pub(super) mod blend;
 pub(super) mod border;
 pub(super) mod build;
 pub use build::scaled::ScaledPaint;
-pub use build::snapshot::{FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
+pub use build::snapshot::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
 pub(super) mod cache_layer;
 pub(super) mod content;
 pub(super) mod exit_mask;
@@ -30,5 +30,7 @@ pub(super) mod text_flights;
 pub(super) mod tracks;
 pub(super) mod web_image;
 
+#[cfg(test)]
+mod grid_reshape_tests;
 #[cfg(test)]
 mod rigid_snap_tests;

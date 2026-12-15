@@ -9,6 +9,7 @@ pub(in crate::runtime) const MAX_MOUNT_ROUNDS: usize = 4;
 impl RuntimeCore {
     /// Whether any live, non-exiting, non-unmounted element with `El::on_mount` has not fired yet
     /// (for example after hitting [`MAX_MOUNT_ROUNDS`] in a chained mount).
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(in crate::runtime) fn mounts_pending(&self) -> bool {
         if !self.tree.has_mount || self.commit.mounted_gen() == self.commit.commit_gen() {
             return false;
@@ -53,7 +54,7 @@ impl RuntimeCore {
                     }
                     live_seen.insert(n.id);
                     if !prev.contains(&n.id) {
-                        to_fire.push((f, self.is_node_local_only(i)));
+                        to_fire.push((f, self.is_node_local_only(i), n.id));
                     }
                 }
             }
@@ -65,12 +66,14 @@ impl RuntimeCore {
             rounds_used += 1;
             let mut round_tx = Tx::default();
             let mut dirty = false;
-            for (f, node_local) in to_fire {
+            for (f, node_local, node_id) in to_fire {
                 let mut one = self.transaction(app);
                 if self.panic_recovery_enabled() {
+                    let _loc = panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
                     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.states(), &mut one))) {
                         drop(one);
-                        self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                        let el_ctx = self.tree.nodes.iter().find(|n| n.id == node_id).map(|n| n.key.as_deref().unwrap_or(n.path.as_str()).to_owned());
+                        self.handle_caught_panic_in(app, panic_recovery::PanicPhase::Handler, el_ctx.as_deref(), payload);
                         dirty = true;
                         any_shared = true;
                         break;
@@ -80,10 +83,7 @@ impl RuntimeCore {
                 }
                 if node_local { one.local_only = true; }
                 if std::mem::take(&mut one.live_only) {
-                    one.commit = Commit::Animate;
-                    one.motion = None;
-                    one.follow_edge = false;
-                    one.color_motion = None;
+                    one.strip_live_only_motion();
                 } else {
                     dirty = true;
                     if !one.local_only { any_shared = true; }
@@ -122,8 +122,11 @@ impl RuntimeCore {
                 tx.commit.merge(commit_mode)
             };
             self.settled |= commit.lands();
+            let preserve_scroll_slack = tx.preserve_scroll_slack
+                || (commit == Commit::Instant && !tx.commit.lands() && tx.commit != Commit::Instant && commit_mode != Commit::Instant);
             let mut follow_tx = Tx {
                 commit,
+                preserve_scroll_slack,
                 unprompted: tx.unprompted && !asked_motion,
                 asked_motion,
                 motion,
@@ -135,7 +138,7 @@ impl RuntimeCore {
             if self.tree.built && follow_tx.cold().is_some_and(|cold| !cold.text_flights.is_empty() || !cold.launches.is_empty()) {
                 let tracing = self.tracing();
                 self.motion.capture_flights(
-                    &self.tree.nodes,
+                    &self.tree,
                     &mut self.paint,
                     &mut self.text,
                     self.env.scale,

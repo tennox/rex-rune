@@ -56,7 +56,7 @@ fn settings_is_816_wide_and_shrinks_with_a_small_window() {
         let (width, height) = (size.0 / scale, size.1 / scale);
         assert!(
             close(dialog[2], (width * 0.92).min(816.) * scale)
-                && close(dialog[3], (height - 52. - 24.) * scale),
+                && close(dialog[3], (height - 24.) * scale - toolbar[3]),
             "{dialog:?} at {scale}"
         );
         assert!(
@@ -65,6 +65,92 @@ fn settings_is_816_wide_and_shrinks_with_a_small_window() {
         );
         std::fs::remove_file(&rt.state.settings_path).ok();
     }
+}
+
+#[test]
+fn interface_defaults_and_terminal_padding_fit_both_page_widths() {
+    for size in [(640., 480.), (1280., 800.)] {
+        let mut rt = settings_at(SettingsSection::Interface, 1., size);
+        let elements = rt.elements();
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("zoom-reset") && e.disabled && !e.focusable)
+        );
+        let density = rect(&rt, "pane-density");
+        let label = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Pane density"))
+            .unwrap();
+        let words = &elements[label.parent.unwrap()];
+        assert!(words.rect[2] >= 160., "{:?}", words.rect);
+        assert_eq!(density[1] >= words.rect[1] + words.rect[3], size.0 == 640.);
+        assert!((168. ..=224.).contains(&density[2]), "{density:?}");
+        let labels: Vec<_> = elements
+            .iter()
+            .filter(|e| e.path.contains("pane-density") && e.role == "radio")
+            .filter_map(|e| e.label.as_deref())
+            .collect();
+        assert_eq!(labels, ["Comfortable", "Compact"]);
+        let active = rect(&rt, "tab-icons-preview-icon");
+        let inactive = rect(&rt, "tab-icons-preview-inactive");
+        assert!(close(active[1], inactive[1]) && active[0] + active[2] < inactive[0]);
+
+        rt.update(|s, _| s.open_section(SettingsSection::Terminal));
+        settle(&mut rt);
+        let x = rect(&rt, "pane-padding-larger");
+        let y = rect(&rt, "pane-padding-y-larger");
+        if size.0 == 640. {
+            assert!(close(x[0], y[0]) && x[1] + x[3] < y[1], "{x:?} {y:?}");
+        } else {
+            assert!(close(x[1], y[1]) && x[0] + x[2] < y[0], "{x:?} {y:?}");
+        }
+    }
+}
+
+#[test]
+fn terminal_with_the_standard_linux_metrics_reaches_cursor_in_the_first_view() {
+    let mut ws = workspace();
+    ws.settings.font_size = 11.;
+    ws.fonts.terminal = Some("IBM Plex Mono");
+    ws.perform(Intent::Settings, &mut rune::Tx::default());
+    ws.open_section(SettingsSection::Terminal);
+    let mut rt = runtime_at(ws, (1280., 800.));
+    settle(&mut rt);
+    let view = rect(&rt, "settings-scroll:terminal");
+    let headings: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.role == "heading" && e.path.contains("settings-scroll:terminal"))
+        .map(|e| (e.text, e.rect))
+        .collect();
+    let cursor = headings
+        .iter()
+        .find(|(label, _)| label.as_deref() == Some("Cursor"))
+        .unwrap()
+        .1;
+    assert!(
+        cursor[1] + cursor[3] <= view[1] + view[3] + 0.5,
+        "{headings:?} in {view:?}"
+    );
+}
+
+#[test]
+fn hosts_header_and_first_hosts_permissions_are_above_the_fold() {
+    let rt = settings_at(SettingsSection::Hosts, 1., (1280., 800.));
+    let add = rect(&rt, "settings-add-host");
+    let host = rect(&rt, "host-row:0");
+    let control = rect(&rt, "remote-control:0");
+    let prompts = rect(&rt, "host-prompts:0");
+    let view = rect(
+        &rt,
+        &format!("settings-scroll:{}", SettingsSection::Hosts.key()),
+    );
+    assert!(add[1] >= view[1] && add[1] + add[3] < host[1]);
+    assert!(host[1] < control[1] && control[1] < prompts[1]);
+    assert!(prompts[1] + prompts[3] <= view[1] + view[3]);
+    assert!(!rt.state.settings.hosts[0].remote_control);
+    assert!(rt.state.settings.hosts[0].prompts);
 }
 
 /// Every element of `role` under the element at `index`.
@@ -336,6 +422,48 @@ fn scroll_to_close_setting(rt: &mut Runtime<Workspace>) {
 }
 
 #[test]
+fn rounded_window_corners_are_searchable_and_save_locally() {
+    let mut rt = settings_at(SettingsSection::Interface, 1., (640., 480.));
+    let key = "rounded-window-corners";
+    assert!(!rt.state.settings.interface.rounded_window_corners);
+    if !crate::app::platform::chrome::ROUND_WINDOW {
+        assert!(!has(&rt, key));
+        return;
+    }
+    let requests = capture_host(&mut rt.state, 0);
+    rt.update(|s, _| {
+        s.settings_nav.search.text = "window corners".into();
+        s.settings_search_changed();
+    });
+    let hit = rt
+        .state
+        .settings_nav
+        .hits()
+        .iter()
+        .position(|h| h.label == "Rounded window corners")
+        .unwrap();
+    rt.update(|s, tx| s.open_settings_hit(hit, tx));
+    settle(&mut rt);
+    let saved = |rt: &Runtime<Workspace>| {
+        relaunch(&rt.state)
+            .settings
+            .interface
+            .rounded_window_corners
+    };
+    click(&mut rt, key);
+    settle(&mut rt);
+    assert!(saved(&rt));
+    rt.update(|_, tx| tx.focus(key, true));
+    settle(&mut rt);
+    press(&mut rt, Key::Text(" ".into()));
+    assert!(!saved(&rt));
+    let disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&rt.state.settings_path).unwrap()).unwrap();
+    assert!(disk["interface"].get("rounded_window_corners").is_none());
+    assert!(requests.is_empty());
+}
+
+#[test]
 fn closing_preference_is_searchable_and_saves_each_choice_locally() {
     let mut rt = settings_at(SettingsSection::Interface, 1., (640., 480.));
     let requests = capture_host(&mut rt.state, 0);
@@ -370,6 +498,92 @@ fn closing_preference_is_searchable_and_saves_each_choice_locally() {
             saved
         );
     }
+    assert!(requests.is_empty() && rt.state.claimed.is_empty());
+}
+
+#[test]
+fn the_undo_close_time_limit_is_searchable_and_saved_only_when_not_a_minute() {
+    use rex_rune::settings::interface::UndoClose;
+    let mut rt = settings_at(SettingsSection::Interface, 1., (640., 480.));
+    let requests = capture_host(&mut rt.state, 0);
+    assert_eq!(rt.state.settings.interface.undo_close, UndoClose::Minute);
+    rt.update(|s, _| {
+        s.settings_nav.search.text = "undo close".into();
+        s.settings_search_changed();
+    });
+    let hit = rt
+        .state
+        .settings_nav
+        .hits()
+        .iter()
+        .position(|h| h.label == "Undo Close time limit" && h.page == SettingsSection::Interface)
+        .expect("found by name");
+    rt.update(|s, tx| s.open_settings_hit(hit, tx));
+    settle(&mut rt);
+    let texts = |rt: &Runtime<Workspace>| -> Vec<String> {
+        rt.elements().into_iter().filter_map(|e| e.text).collect()
+    };
+    for (index, limit, written) in [
+        (0, UndoClose::Off, Some("off")),
+        (1, UndoClose::Seconds30, Some("30s")),
+        (3, UndoClose::Minutes2, Some("2m")),
+        (4, UndoClose::Minutes5, Some("5m")),
+        (2, UndoClose::Minute, None),
+    ] {
+        click(&mut rt, "undo-close");
+        settle(&mut rt);
+        click(&mut rt, &format!("entry:{index}"));
+        settle(&mut rt);
+        assert!(matches!(kind(&rt), Some(PanelKind::Settings)));
+        assert_eq!(rt.state.settings.interface.undo_close, limit);
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&rt.state.settings_path).unwrap()).unwrap();
+        assert_eq!(
+            disk["interface"].get("undo_close").and_then(|v| v.as_str()),
+            written
+        );
+        assert_eq!(relaunch(&rt.state).settings.interface.undo_close, limit);
+        let helper = if limit == UndoClose::Off {
+            "Closed programs end right away."
+        } else {
+            "Closed programs keep running until the time is up."
+        };
+        assert!(texts(&rt).iter().any(|t| t == helper), "{limit:?}");
+    }
+    // The limit's footnote names what each server does, and says a close that skipped its
+    // question keeps its hold.
+    let footnote = |rt: &Runtime<Workspace>| {
+        texts(rt)
+            .into_iter()
+            .find(|t| t.starts_with("Undo close in Commands reopens"))
+            .unwrap()
+    };
+    let skipped = "held for 10 minutes, whatever this limit";
+    assert!(footnote(&rt).contains(skipped));
+    assert!(footnote(&rt).contains("Rex Server API 33 or later (Rex 1.0.2-preview.1 or newer)"));
+    assert!(footnote(&rt).contains(
+        "Rex servers on API 20 to 32 hold a close for 1 minute unless this is Off, and earlier \
+         servers cannot undo a close."
+    ));
+    // With If a program is running chosen, its own footnote says the ten minutes, once.
+    rt.update(|s, _| s.settings.interface.close_confirm = CloseConfirm::IfProgram);
+    settle(&mut rt);
+    assert!(!footnote(&rt).contains(skipped));
+    assert_eq!(
+        texts(&rt)
+            .iter()
+            .filter(|t| t.contains("10 minutes"))
+            .count(),
+        1
+    );
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|t| t.contains("whatever the Undo Close time limit"))
+    );
+    // A value from a newer version reads as the minute every server gave before.
+    let newer: Settings = serde_json::from_str(r#"{"interface": {"undo_close": "1h"}}"#).unwrap();
+    assert_eq!(newer.interface.undo_close, UndoClose::Minute);
     assert!(requests.is_empty() && rt.state.claimed.is_empty());
 }
 
@@ -526,6 +740,43 @@ fn a_choice_without_settings_behind_it_closes_and_ignores_a_stale_index() {
 }
 
 #[test]
+fn by_state_is_searchable_and_opens_the_rail_even_at_minimum_width() {
+    for size in [(640., 480.), (1024., 700.)] {
+        let mut rt = settings_at(SettingsSection::Interface, 1., size);
+        rt.update(|s, _| {
+            s.settings_nav.search.text = "by state".into();
+            s.settings_search_changed();
+        });
+        let hit = rt
+            .state
+            .settings_nav
+            .hits()
+            .iter()
+            .position(|h| h.label == "Tab position")
+            .unwrap();
+        rt.update(|s, tx| s.open_settings_hit(hit, tx));
+        rt.update(|_, tx| tx.scroll_center("tab-position"));
+        settle(&mut rt);
+        let [x, y, w, h] = rect(&rt, "tab-position");
+        assert!(x > 0. && x + w <= size.0 && y > 0. && y + h <= size.1);
+        let density = rect(&rt, "pane-density");
+        assert!(close(x + w, density[0] + density[2]));
+        let segment = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "radio" && e.label.as_deref() == Some("By state"))
+            .unwrap()
+            .rect;
+        assert!(close(segment[0] + segment[2], x + w) && segment[2] >= 110.);
+        rt.pointer_down(segment[0] + 10., y + 12.);
+        rt.pointer_up(segment[0] + 10., y + 12.);
+        settle(&mut rt);
+        assert!(rt.state.by_state());
+        assert!(relaunch(&rt.state).by_state());
+    }
+}
+
+#[test]
 fn disclosure_rows_and_segments_work_from_the_keyboard() {
     let mut rt = settings_at(SettingsSection::Terminal, 1., (1440., 1000.));
     press(&mut rt, Key::Tab); // Close
@@ -558,8 +809,8 @@ fn disclosure_rows_and_segments_work_from_the_keyboard() {
     let density = rect(&rt, "pane-density");
     let tabs = rect(&rt, "tab-position");
     assert!(
-        close(density[0], tabs[0]) && close(density[2], tabs[2]),
-        "segmented controls share both edges: {density:?} {tabs:?}"
+        close(density[0] + density[2], tabs[0] + tabs[2]) && close(density[2] / 2., tabs[2] / 3.),
+        "same trailing edge and segment width: {density:?} {tabs:?}"
     );
     assert!(!rt.state.settings.vertical_tabs);
     // Panes includes two fading switches; the following group may now be below the fold.

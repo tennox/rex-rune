@@ -440,10 +440,12 @@ fn reference_link_decos(
     for &(a, b, p, bg_pad, has_rings) in &fx.0 {
         for (bb, line) in boxes(layout, len, a, b) {
             let (x0, w) = (origin[0] + bb.x0 as f32, (bb.x1 - bb.x0) as f32);
+            let l = layout.get(line);
+            let byte = l.as_ref().map_or(b, |l| (l.text_range().end as u32).min(b)).saturating_sub(1);
             if p.bg.is_some() || p.ring.is_some() {
                 let pad = bg_pad * s;
                 let (mut y0, mut y1) = ((origin[1] + bb.y0 as f32).round(), (origin[1] + bb.y1 as f32).round());
-                if let Some(l) = layout.get(line) {
+                if let Some(l) = &l {
                     let base = origin[1] + l.metrics().baseline;
                     let (mut asc, mut desc) = (0.0f32, 0.0f32);
                     for run in l.runs() {
@@ -458,10 +460,14 @@ fn reference_link_decos(
                         y1 = (base + desc + 1.0 * s).round();
                     }
                 }
-                let rect = [x0 - pad, y0, w + 2.0 * pad, y1 - y0];
+                let (pad_l, pad_r) = match l.as_ref() {
+                    Some(l) if pad > 0.0 => crate::text::wrapped_edge_pads(l, (a as usize).min(len), (b as usize).min(len), layout.is_rtl(), pad),
+                    _ => (pad, pad),
+                };
+                let rect = [x0 - pad_l, y0, w + pad_l + pad_r, y1 - y0];
                 let ring = p.ring.map(|(c, rw)| (c, rw * s));
                 let contained = |d: &&PaintedDeco| {
-                    d.radius > 0.0
+                    d.is_span_bg()
                         && d.rect[0] >= rect[0] - 1.5
                         && d.rect[0] + d.rect[2] <= rect[0] + rect[2] + 1.5
                         && d.rect[1] < y1
@@ -473,7 +479,7 @@ fn reference_link_decos(
                     && out.iter().filter(contained).any(|d| (d.rect[0] + d.rect[2] - rect[0] - rect[2]).abs() < 1.5);
                 let mut matched = false;
                 for d in out.iter_mut().filter(|d| {
-                    d.radius > 0.0
+                    d.is_span_bg()
                         && d.rect[0] >= rect[0] - 1.5
                         && d.rect[0] + d.rect[2] <= rect[0] + rect[2] + 1.5
                         && (split || ((d.rect[0] - rect[0]).abs() < 1.5 && (d.rect[2] - rect[2]).abs() < 1.5))
@@ -492,18 +498,19 @@ fn reference_link_decos(
                     out.push(PaintedDeco {
                         deco: Deco { rect, color: p.bg.unwrap_or(Color::TRANSPARENT), radius: 4.0 * s },
                         ring,
+                        ring_sides: None,
                         corners: None,
                         pattern: None,
-                        byte: b.saturating_sub(1),
+                        byte, line_index: line as u32, kind: crate::text::PaintedDecoKind::SpanBackground,
                     });
                 }
             }
-            if let (Some(c), Some(l)) = (p.underline, layout.get(line)) {
+            if let (Some(c), Some(l)) = (p.underline, &l) {
                 let y = (origin[1] + l.metrics().baseline + 2.0 * s).round();
-                let (x0, x1) = crate::text::underline_edges(&l, origin[0], bb.x0 as f32, bb.x1 as f32);
+                let (x0, x1) = crate::text::underline_edges(l, origin[0], bb.x0 as f32, bb.x1 as f32);
                 let w = x1 - x0;
                 if let Some(d) = out.iter_mut().find(|d| {
-                    d.radius == 0.0
+                    d.is_line()
                         && (d.rect[0] - x0).abs() < 1.5
                         && (d.rect[2] - w).abs() < 1.5
                         && (d.rect[1] - y).abs() < 1.5
@@ -513,9 +520,10 @@ fn reference_link_decos(
                     out.push(PaintedDeco {
                         deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 },
                         ring: None,
+                        ring_sides: None,
                         corners: None,
                         pattern: None,
-                        byte: 0,
+                        byte, line_index: line as u32, kind: crate::text::PaintedDecoKind::Line,
                     });
                 }
             }
@@ -524,12 +532,12 @@ fn reference_link_decos(
 }
 
 #[allow(clippy::type_complexity)]
-fn deco_snapshot(out: &[PaintedDeco]) -> Vec<([f32; 4], Color, f32, Option<(Color, f32)>, u32)> {
-    out.iter().map(|d| (d.rect, d.color, d.radius, d.ring, d.byte)).collect()
+fn deco_snapshot(out: &[PaintedDeco]) -> Vec<([f32; 4], Color, f32, Option<(Color, f32)>, u32, crate::text::PaintedDecoKind)> {
+    out.iter().map(|d| (d.rect, d.color, d.radius, d.ring, d.byte, d.kind)).collect()
 }
 
 fn clone_decos(out: &[PaintedDeco]) -> Vec<PaintedDeco> {
-    out.iter().map(|d| PaintedDeco { deco: d.deco, ring: d.ring, corners: d.corners, pattern: d.pattern, byte: d.byte }).collect()
+    out.iter().map(|d| PaintedDeco { deco: d.deco, ring: d.ring, ring_sides: d.ring_sides, corners: d.corners, pattern: d.pattern, byte: d.byte, line_index: d.line_index, kind: d.kind }).collect()
 }
 
 #[test]

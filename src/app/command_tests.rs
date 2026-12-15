@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 
 /// Every row Commands lists for `fixture()`, in order. A row leaving this list is a command
 /// someone can no longer reach: remove its id here only on purpose. `host.start_server`,
-/// `host.check_key`, `host.install_rex` and `app.update` are listed only while they apply.
+/// `host.check_key`, `host.install_rex`, `app.update`, `app.config_reload_home` and
+/// `app.config_path_home` are listed only while they apply.
 const IDS: &[&str] = &[
     "session.switch",
     "client.activity",
@@ -37,6 +38,8 @@ const IDS: &[&str] = &[
     "tab.next_global",
     "tab.previous_global",
     "focus_history.tab",
+    "tab.move_to_previous_session",
+    "tab.move_to_next_session",
     "tab.mute",
     "tab.move_left",
     "tab.move_right",
@@ -108,6 +111,7 @@ const IDS: &[&str] = &[
     "host.remove",
     "view.sidebar",
     "view.tab_position",
+    "view.tabs_by_state",
     "view.pane_density",
     "view.toolbar",
     "view.full_screen",
@@ -267,6 +271,20 @@ fn the_command_list_is_pinned_and_shown_whole() {
 }
 
 #[test]
+fn filtering_sidebar_hosts_opens_a_followup_from_commands() {
+    let (mut ws, ..) = fixture();
+    search(&mut ws, "Filter sidebar hosts");
+    let entries = ws.entries();
+    assert_eq!(entries[0].id.as_deref(), Some("host.filter"));
+    assert!(entries[0].followup);
+    ws.submit(&mut rune::Tx::default());
+    assert!(matches!(
+        ws.panel.as_ref().map(|p| &p.kind),
+        Some(PanelKind::HostFilter)
+    ));
+}
+
+#[test]
 fn every_registered_action_has_a_row_or_a_stated_reason() {
     let (mut ws, ..) = fixture();
     ws.settings.experimental.multi_server_workspaces = true;
@@ -403,7 +421,7 @@ fn a_search_is_one_list_with_the_best_match_first() {
     search(&mut ws, "quit");
     assert_eq!(labels(&ws), ["Close app"]);
     search(&mut ws, "view");
-    assert_eq!(labels(&ws).len(), 14, "every View command");
+    assert_eq!(labels(&ws).len(), 15, "every View command");
     // A shortcut is found as typed, not by its letters.
     search(&mut ws, "ctrl shift d");
     // The exact D shortcut ranks ahead of the Down prefix.
@@ -480,7 +498,7 @@ fn an_abbreviation_finds_its_command_first_and_lights_its_letters() {
         ("zmp", "Zoom pane", &["Z", "m", "p"]),
         ("clpt", "Close pane or tab…", &["Cl", "p", "t"]),
         ("cpid", "Copy pane ID", &["C", "p", "ID"]),
-        ("rconf", "Reload config", &["R", "conf"]),
+        ("rconf", "Reload test-0's Rex config", &["R", "conf"]),
         ("sbar", "Show sidebar", &["S", "bar"]),
         ("fscr", "Enter full screen", &["f", "scr"]),
     ] {
@@ -938,6 +956,150 @@ fn close_session_asks_first_and_names_the_session() {
 }
 
 #[test]
+fn tab_transfers_append_the_foreground_tab_in_this_hosts_session_order() {
+    for (action, id, destination) in [
+        (
+            actions::MOVE_TAB_PREVIOUS,
+            "tab.move_to_previous_session",
+            "z",
+        ),
+        (actions::MOVE_TAB_NEXT, "tab.move_to_next_session", "a"),
+    ] {
+        let (mut ws, first, second) = fixture();
+        let model = &mut ws.hosts[0].model;
+        model.sessions = vec![session("z"), session("s"), session("a")];
+        model.protocol.api_revision = Some(22);
+        model.connection_epoch = 42;
+        model.foreground_window = Some("single".into());
+        let spec = actions::find(action).unwrap();
+        assert!(spec.requires_person() && matches!(spec.remote(), actions::Remote::Never(_)));
+        assert!(!spec.accepts(&json!({"session_id":"u"})));
+        let entry = command(&ws, id).entry;
+        assert!(entry.keys.is_empty());
+        assert!(ws.shortcut_rows().iter().any(|row| row.action == action
+            && row.title == entry.label
+            && row.keys.is_empty()
+            && row.recordable));
+        choose(&mut ws, id);
+        let HostCommand::LayoutDrop {
+            epoch: 42,
+            operation,
+        } = first.try_recv().unwrap()
+        else {
+            panic!("expected a transfer on the current connection");
+        };
+        assert_eq!(
+            operation.wire(),
+            (
+                "session.transfer_window",
+                json!({
+                    "session_id":"s", "window_id":"single", "to_session_id":destination
+                })
+            )
+        );
+        assert!(first.is_empty() && second.is_empty());
+        assert_eq!(ws.model().selected.as_deref(), Some("s"));
+        assert_eq!(ws.model().view().unwrap().windows.len(), 2);
+    }
+}
+
+#[test]
+fn returned_tab_transfers_explain_the_refusal_without_moving_a_tab() {
+    for action in [actions::MOVE_TAB_PREVIOUS, actions::MOVE_TAB_NEXT] {
+        let (mut ws, first, second) = fixture();
+        let mut model = ws.hosts[0].model.clone();
+        model.sessions = vec![session("before"), session("s"), session("after")];
+        model.protocol.api_revision = Some(41);
+        model
+            .client_actions
+            .push(rex_rune::connection::actions::Queued {
+                generation: ws.keymap_generation,
+                session: model.selected.clone(),
+                block: None,
+                action: serde_json::from_value(json!({"action": action})).unwrap(),
+            });
+        *ws.hosts[0].connection.model.lock().unwrap() = model;
+        ws.sync(0, &mut rune::Tx::default());
+        assert_eq!(
+            notices(&ws),
+            [
+                "Returned client action skipped: only the person at this computer can move a tab between sessions."
+            ]
+        );
+        assert!(
+            !first
+                .try_iter()
+                .chain(second.try_iter())
+                .any(|c| matches!(c, HostCommand::LayoutDrop { .. }))
+        );
+    }
+}
+
+#[test]
+fn tab_transfer_rows_and_dispatch_share_the_same_boundaries() {
+    for (connected, revision, reason) in [
+        (false, Some(41), "Host disconnected"),
+        (true, None, "Requires Rex Server API 22 or later"),
+        (true, Some(21), "Requires Rex Server API 22 or later"),
+        (true, Some(41), "No previous session"),
+    ] {
+        let (mut ws, first, second) = fixture();
+        let model = &mut ws.hosts[0].model;
+        model.connected = connected;
+        model.protocol.api_revision = revision;
+        let entry = command(&ws, "tab.move_to_previous_session").entry;
+        assert!(!entry.enabled);
+        assert_eq!(entry.detail, reason);
+        run(&mut ws, actions::MOVE_TAB_PREVIOUS);
+        assert_eq!(notices(&ws).last(), Some(&reason));
+        assert!(first.is_empty() && second.is_empty());
+    }
+    let (mut ws, first, second) = fixture();
+    ws.hosts[0].model.protocol.api_revision = Some(41);
+    ws.hosts[0].model.sessions.reverse();
+    run(&mut ws, actions::MOVE_TAB_NEXT);
+    assert_eq!(notices(&ws).last(), Some(&"No next session"));
+    ws.hosts[0].model.views.clear();
+    run(&mut ws, actions::MOVE_TAB_PREVIOUS);
+    assert_eq!(notices(&ws).last(), Some(&"No tab to move"));
+    assert!(first.is_empty() && second.is_empty());
+}
+
+#[test]
+fn tab_transfer_shortcut_never_types_into_the_pane_even_at_the_end() {
+    let (mut ws, first, second) = fixture();
+    ws.hosts[0].model.protocol.api_revision = Some(41);
+    let (sender, pty) = flume::unbounded();
+    live_terminal(&mut ws, "block:b", &sender);
+    overrides(
+        &mut ws,
+        json!([{"keys":"q","action":actions::MOVE_TAB_NEXT}]),
+    );
+    let mut rt = runtime(ws);
+    press(&mut rt, Key::Text("q".into()));
+    rt.update(|s, _| s.hosts[0].model.sessions.reverse());
+    press(&mut rt, Key::Text("q".into()));
+    assert_eq!(notices(&rt.state).last(), Some(&"No next session"));
+    let moves: Vec<_> = first
+        .try_iter()
+        .filter_map(|cmd| match cmd {
+            HostCommand::LayoutDrop { operation, .. } => Some(operation.wire()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        moves,
+        [(
+            "session.transfer_window",
+            json!({
+                "session_id":"s", "window_id":"split", "to_session_id":"t"
+            })
+        )]
+    );
+    assert!(second.is_empty() && sent_keys(&pty).is_empty());
+}
+
+#[test]
 fn undo_close_is_local_unbound_and_available_only_on_the_connected_active_host() {
     let (mut ws, first, second) = fixture();
     let action = actions::UNDO_CLOSE;
@@ -1174,6 +1336,29 @@ fn view_commands_name_the_change_they_make() {
     choose(&mut ws, "view.tab_position");
     assert!(!ws.settings.vertical_tabs);
 
+    assert_eq!(label(&ws, "view.tabs_by_state"), "List tabs by state");
+    choose(&mut ws, "view.tabs_by_state");
+    assert!(ws.by_state());
+    assert_eq!(label(&ws, "view.tabs_by_state"), "List tabs by session");
+    assert_eq!(label(&ws, "session.switch"), "Find a terminal…");
+    assert_eq!(command(&ws, "session.switch").entry.detail, "Ctrl K");
+    assert!(command(&ws, "session.switcher").entry.keys.is_empty());
+    choose(&mut ws, "session.switch");
+    assert!(matches!(
+        ws.panel.as_ref().unwrap().kind,
+        PanelKind::Terminals
+    ));
+    ws.close_panel(&mut rune::Tx::default());
+    choose(&mut ws, "session.switcher");
+    assert!(matches!(
+        ws.panel.as_ref().unwrap().kind,
+        PanelKind::Picker(true)
+    ));
+    ws.close_panel(&mut rune::Tx::default());
+    choose(&mut ws, "view.tabs_by_state");
+    assert!(!ws.by_state() && ws.sidebar_tabs());
+    assert_eq!(label(&ws, "session.switch"), "Switch session…");
+
     assert_eq!(label(&ws, "view.pane_density"), "Use compact panes");
     choose(&mut ws, "view.pane_density");
     assert_eq!(ws.settings.pane_density, PaneDensity::Compact);
@@ -1339,7 +1524,12 @@ fn the_hosts_own_actions_are_listed_after_its_commands() {
     // Found by the server's own keywords and category, and by the action's name.
     for query in ["layouts", "tests", "dev_layout"] {
         search(&mut ws, query);
-        assert_eq!(labels(&ws), ["Dev layout"], "{query}");
+        // Reload and Copy config name test-0, so its name finds them too.
+        let found: Vec<_> = labels(&ws)
+            .into_iter()
+            .filter(|label| !label.contains("test-0's"))
+            .collect();
+        assert_eq!(found, ["Dev layout"], "{query}");
     }
 
     // Another host's actions are not this one's.
@@ -1398,7 +1588,7 @@ fn a_server_action_runs_once_on_its_host_for_the_pane_on_screen() {
 }
 
 #[test]
-fn the_list_shows_about_twenty_rows_and_scrolls_to_the_rest() {
+fn the_list_shows_thirteen_rows_and_scrolls_to_the_rest() {
     let (ws, ..) = fixture();
     // The app's poll hook reveals the selection as it moves.
     let mut rt = polled_runtime_at(ws, (1440., 1000.));
@@ -1419,9 +1609,13 @@ fn the_list_shows_about_twenty_rows_and_scrolls_to_the_rest() {
     let viewport = rect(&rt, "results-scroll");
     assert_eq!(
         viewport[3].round(),
-        620.,
-        "twenty 31 pt rows, with room to spare"
+        399.,
+        "22 pt heading, thirteen 28 pt rows and thirteen 1 pt gaps"
     );
+    let last = rect(&rt, "entry:12");
+    assert_eq!(last[3], 28.);
+    assert_eq!(last[1] + last[3], viewport[1] + viewport[3]);
+    assert!(rect(&rt, "entry:13")[1] >= viewport[1] + viewport[3]);
     let content = rect(&rt, "results");
     assert!(
         content[3] > viewport[3] * 2.,
@@ -1449,7 +1643,7 @@ fn the_list_shows_about_twenty_rows_and_scrolls_to_the_rest() {
     assert!(
         words
             .iter()
-            .any(|w| w == "More below: Pane · Host · View · App"),
+            .any(|w| w == "More below: Tab · Pane · Host · View · App"),
         "the hint names the groups further down: {words:?}"
     );
     let new_tab = rt
@@ -1458,12 +1652,26 @@ fn the_list_shows_about_twenty_rows_and_scrolls_to_the_rest() {
         .iter()
         .position(|e| e.label == "New tab")
         .expect("a New tab row");
+    assert!(rect(&rt, &format!("entry:{new_tab}"))[1] >= viewport[1] + viewport[3]);
+    rt.update(|s, _| s.select_row(new_tab));
+    for _ in 0..60 {
+        rt.frame(1. / 60.);
+    }
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|w| w == "More below: Pane · Host · View · App")
+    );
     let row = rect(&rt, &format!("entry:{new_tab}"));
     assert!(
         row[1] + row[3] <= viewport[1] + viewport[3],
         "Tab's first row is on screen, so Tab is not named as below: {row:?}"
     );
 
+    rt.update(|s, _| s.select_row(0));
+    for _ in 0..60 {
+        rt.frame(1. / 60.);
+    }
     // Down from the last row on screen scrolls the next one into view.
     for _ in 0..25 {
         rt.key(KeyEvent {

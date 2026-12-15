@@ -2,7 +2,7 @@
 //!
 //! Captures pointer button press/release, touch-down, and keyboard key press/release serials
 //! per `wl_seat` on a single separate non-watched Wayland `Connection` (so pointer motion never
-//! wakes `WaylandWatch` or `set_wake_on_wayland_read`).
+//! wakes `set_wake_on_wayland_read`).
 //!
 //! - Drag-out (`drag_source`) queries press-only serials matched to the origin `wl_surface`
 //!   via [`SerialState::latest_for_surface`] / [`wire::latest_press`].
@@ -16,7 +16,7 @@
 //!   event-loop turn, so pointer motion and `wl_keyboard.keymap` fds never accumulate for
 //!   layer-shell-only apps that rarely read a serial.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use crate::platform::wayland::drop::machine::SurfaceId;
 
@@ -68,7 +68,7 @@ struct SeatSerials {
 /// Pure per-display seat capability & serial state machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SerialState {
-    seats: HashMap<u32, SeatSerials>,
+    seats: FxHashMap<u32, SeatSerials>,
     next_order: u64,
 }
 

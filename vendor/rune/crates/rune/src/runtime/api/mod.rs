@@ -5,10 +5,13 @@
 use super::*;
 
 mod a11y;
+mod clipboard;
 mod elements;
 mod frame;
 mod keymap;
 mod motion;
+mod paint;
+pub use paint::PaintBuffers;
 mod present;
 mod selection;
 mod settings;

@@ -10,13 +10,30 @@
 
 #[cfg(target_os = "android")]
 mod a11y;
+#[cfg(test)]
+mod accessibility_prefs_tests;
+#[cfg(test)]
+mod back_gesture_tests;
 #[cfg(target_os = "android")]
 pub(crate) mod bridge;
+#[cfg(target_os = "android")]
+pub(crate) mod credentials_jni;
+#[cfg(test)]
+mod capture_exclusion_tests;
+pub(crate) mod commit_content;
+#[cfg(test)]
+mod commit_content_tests;
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod dirs;
+#[cfg(test)]
+mod dirs_tests;
 #[cfg(target_os = "android")]
 mod document;
 pub(crate) mod editor;
 #[cfg(test)]
 mod editor_tests;
+#[cfg(test)]
+mod frame_hooks_tests;
 pub(crate) mod haptics;
 #[cfg(target_os = "android")]
 mod host;
@@ -26,6 +43,9 @@ mod ime_window_tests;
 pub(crate) mod input;
 #[cfg(test)]
 mod input_tests;
+pub(crate) mod incoming_share;
+#[cfg(test)]
+mod incoming_share_tests;
 pub(crate) mod links;
 #[cfg(test)]
 mod links_tests;
@@ -34,6 +54,11 @@ mod logcat;
 pub(crate) mod machine;
 #[cfg(test)]
 mod machine_tests;
+#[cfg(all(target_os = "android", feature = "media"))]
+mod media_jni;
+pub(crate) mod memory;
+#[cfg(test)]
+mod memory_tests;
 mod page;
 pub(crate) mod perf_hint;
 #[cfg(test)]
@@ -41,12 +66,12 @@ mod perf_hint_tests;
 pub(crate) mod picker;
 #[cfg(test)]
 mod picker_tests;
-#[cfg(target_os = "android")]
-pub(crate) mod pipeline_cache;
 pub(crate) mod presence;
 pub(crate) mod prewarm;
 #[cfg(test)]
 mod prewarm_tests;
+#[cfg(test)]
+mod saved_state_tests;
 #[cfg(target_os = "android")]
 mod presence_jni;
 pub(crate) mod selection;
@@ -54,6 +79,8 @@ pub(crate) mod selection;
 mod selection_jni;
 #[cfg(test)]
 mod selection_tests;
+#[cfg(target_os = "android")]
+mod spell_jni;
 pub(crate) mod stack;
 #[cfg(test)]
 mod stack_tests;
@@ -64,8 +91,11 @@ pub(crate) mod touch;
 mod touch_tests;
 
 #[cfg(target_os = "android")]
-pub(crate) use bridge::{clipboard_revision, open_url};
+pub(crate) use bridge::open_url;
 #[cfg(target_os = "android")]
+pub use dirs::{cache_dir, files_dir, set_app_dirs, set_cache_dir, set_files_dir};
+#[cfg(target_os = "android")]
+#[doc(hidden)]
 pub use host::jni_on_load;
 #[cfg(target_os = "android")]
 pub(crate) use host::{notify_opened, run, run_windows};

@@ -1,10 +1,13 @@
 pub(crate) mod activation;
+pub(crate) mod appmenu;
 pub(crate) mod backdrop;
 pub(crate) mod drag_source;
 pub(crate) mod drop;
 pub(crate) mod flash;
 #[cfg(any(test, all(feature = "native-file-dialog", target_os = "linux")))]
 pub(crate) mod foreign;
+#[cfg(test)]
+mod axis_value120_tests;
 #[cfg(test)]
 mod keyboard_repeat_tests;
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Motion, live values, timers, paint, clipboard, memo and URL request forwarders on `Runtime`.
+//! Motion, live values, timers, paint, memo and URL request forwarders on `Runtime`.
 
 use super::*;
 
@@ -132,6 +132,26 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_paint_keep_strict(&mut self, strict: bool) { self.core_mut().paint.set_paint_keep_strict(strict); }
 
+    /// Debug builds: copy kept subtrees from the previous frame, matching release builds, instead
+    /// of repainting every kept node to run the self-check (the debug default).
+    ///
+    /// Intended for downstream headless test suites that want release-like paint cost and frames;
+    /// the self-check is skipped while enabled, so keep a separate pass with it off (optionally
+    /// with `RUNE_PAINT_KEEP_STRICT=1` or [`Self::set_paint_keep_strict`]). No-op in release
+    /// builds.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 1.0));
+    /// rt.set_paint_keep_copies(true);
+    /// rt.frame(0.0);
+    /// rt.frame(1.0 / 60.0);
+    /// assert_eq!(rt.paint_keep_mismatches(), 0);
+    /// ```
+    #[inline(always)]
+    pub fn set_paint_keep_copies(&mut self, copies: bool) { self.core_mut().set_paint_keep_copies(copies); }
+
     /// Debug builds: total `PaintKeep` self-check mismatches observed on this runtime across both
     /// unshifted and scroll-shifted copies. Always `0` in release builds.
     #[inline(always)]
@@ -166,9 +186,20 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn motion_elements(&self, out: &mut Vec<MotionElement>) { self.core().motion_elements(out); }
 
+    /// Completed motion events ([`MotionEvent::Completed`](crate::MotionEvent::Completed)) drained
+    /// since the last [`Self::take_motion_events`] call.
+    #[inline(always)]
+    pub fn motion_events(&self) -> &[rune_motion::MotionEvent] { self.core().motion_events() }
+
+    /// Takes and clears the completed motion events
+    /// ([`MotionEvent::Completed`](crate::MotionEvent::Completed)) drained since the last call.
+    #[inline(always)]
+    pub fn take_motion_events(&mut self) -> Vec<rune_motion::MotionEvent> { self.core_mut().take_motion_events() }
+
     #[inline(always)]
     pub fn element_path(&self, id: NodeId) -> Option<(&str, Option<&str>)> { self.core().element_path(id) }
 
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     #[inline(always)]
     pub fn rewind(&self) -> Option<&crate::rewind::Rewind> { self.core().rewind() }
 
@@ -196,11 +227,7 @@ impl<S: 'static> Runtime<S> {
     #[doc(hidden)]
     #[inline(always)]
     pub fn rest(&mut self) {
-        let core = self.core_mut();
-        if !core.live_visible() {
-            core.drop_images();
-        }
-        core.rest();
+        self.core_mut().rest_with_visibility();
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -216,6 +243,19 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub(crate) fn loop_step(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> { self.core_mut().loop_step(dt) }
+
+    /// Headless tests: one loop-only step on the virtual clock, checked against the ordinary
+    /// frame of `dt` seconds that runs in its place (what `RUNE_LOOP_CHECK=1` does each frame).
+    /// `Ok` is how many instances the two drew differently and the largest difference
+    /// (`(0, 0.0)` when they agree). `Err` is why a step can't draw this frame; the ordinary
+    /// frame has run either way. An app's test uses it to hold an indicator to the loop-only path.
+    #[doc(hidden)]
+    #[inline]
+    pub fn loop_step_checked_headless(&mut self, dt: f64) -> Result<(usize, f32), &'static str> {
+        let asked = self.core_mut().loop_step_checked(dt);
+        self.frame(dt);
+        self.core_mut().finish_loop_step_checked_headless(asked)
+    }
 
     #[inline(always)]
     pub(crate) fn loop_check_on(&self) -> bool { self.core().loop_check_on() }
@@ -273,20 +313,6 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().commit.memo.clear_stale_reuses();
     }
 
-    /// Takes and clears the pending clipboard write requested by a focused field or handler
-    /// (`Tx::copy`), leaving `copy_request` empty.
-    ///
-    /// ```
-    /// use rune::{Env, Runtime, el};
-    ///
-    /// let mut rt = Runtime::new((), |_, _| el(), (40.0, 40.0), Env::default());
-    /// rt.update(|_, tx| tx.copy("hello"));
-    /// assert_eq!(rt.take_copy_request().as_deref(), Some("hello"));
-    /// assert!(rt.take_copy_request().is_none());
-    /// ```
-    #[inline(always)]
-    pub fn take_copy_request(&mut self) -> Option<crate::ClipboardWrite> { self.core_mut().take_copy_request() }
-
     /// Takes and clears the pending window-close, quit, or relaunch request
     /// ([`Tx::close_window`], [`Tx::quit`], [`Tx::relaunch`]), leaving `shell_request` empty.
     ///
@@ -304,6 +330,13 @@ impl<S: 'static> Runtime<S> {
     /// Takes the links handlers asked to open that this runtime didn't open.
     #[inline(always)]
     pub fn take_url_requests(&mut self) -> Vec<String> { self.core_mut().host.take_url_requests() }
+
+    /// Takes the browser history updates queued by [`Tx::push_url`] and [`Tx::replace_url`]
+    /// that this runtime recorded in headless runs and tests.
+    #[inline(always)]
+    pub fn take_history_requests(&mut self) -> Vec<crate::HistoryRequest> {
+        self.core_mut().host.take_history_requests()
+    }
 
     /// Takes the schemes [`AppHandle::register_url_scheme`](crate::AppHandle::register_url_scheme)
     /// asked to claim that this runtime didn't claim with the system (lowercased, in order): all
@@ -326,6 +359,11 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn take_path_requests(&mut self) -> Vec<crate::PathRequest> { self.core_mut().host.take_path_requests() }
 
+    /// Takes and clears system Look Up requests queued by [`Tx::look_up`](crate::Tx::look_up)
+    /// (recorded in headless runs and tests, presented natively on macOS and iOS).
+    #[inline(always)]
+    pub fn take_look_up_requests(&mut self) -> Vec<crate::LookUpRequest> { self.core_mut().host.take_look_up_requests() }
+
     #[cfg(feature = "hot")]
     #[inline(always)]
     pub(crate) fn hot_scrolls(&self) -> Vec<(String, f64)> { self.core().hot_scrolls() }
@@ -333,4 +371,26 @@ impl<S: 'static> Runtime<S> {
     #[cfg(feature = "hot")]
     #[inline(always)]
     pub(crate) fn hot_motion(&self) -> Vec<(String, [f32; 4], [f32; 4])> { self.core().tree.hot_motion(&self.core().scene) }
+}
+
+impl RuntimeCore {
+    #[inline(never)]
+    pub(crate) fn rest_with_visibility(&mut self) {
+        if !self.live_visible() {
+            self.drop_images();
+        }
+        self.rest();
+    }
+
+    #[inline(never)]
+    pub(crate) fn finish_loop_step_checked_headless(
+        &mut self,
+        asked: Result<Vec<u32>, &'static str>,
+    ) -> Result<(usize, f32), &'static str> {
+        match (self.loop_checked(), asked) {
+            (Some(found), _) => Ok(found),
+            (None, Err(why)) => Err(why),
+            (None, Ok(_)) => Err("the step ran unchecked"),
+        }
+    }
 }

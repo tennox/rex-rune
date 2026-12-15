@@ -439,12 +439,13 @@ pub(crate) fn attach<S: 'static>(rt: &mut crate::Runtime<S>, playground: Option<
 
 /// Window size in points whose open playground stage area matches `stage` for the attached
 /// playground's loaded column widths (`None` when no enabled playground is attached).
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
 pub(crate) fn window_size_for_stage<S: 'static>(rt: &crate::Runtime<S>, stage: (f32, f32)) -> Option<(f32, f32)> {
     rt.hooks.playground.as_deref().map(|live| live.window_size_for_stage(stage))
 }
 
 /// `--playground [NAME]`'s optional story name, taking it when the next argument isn't a flag.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn arg(argv: &[String], i: &mut usize) -> Option<String> {
     let name = argv.get(*i + 1).filter(|v| !v.starts_with("--")).cloned();
     if name.is_some() { *i += 1; }

@@ -1,12 +1,12 @@
 //! Settings → Terminal → Advanced font settings: the line height, the character spacing,
-//! which of bold and italic are drawn, and the ordered fallback fonts. The first three apply
-//! to every terminal as they change, with a preview above them; the fallback list, like the
-//! terminal font, is used when the client is reopened.
+//! whether ordinary text slants, the weight of bold text, which of bold and italic are drawn,
+//! and the ordered fallback fonts; and the Font weight row of the Terminal page. All of it
+//! applies to every terminal as it changes, with a preview above the controls.
 use super::{
     panel::Intent,
     settings_kit::{
-        ChipTone, button, card, footnote, on_return, page, row_frame, section, select_row, setting,
-        state_chip, stepper, words,
+        ChipTone, Segment, button, card, footnote, on_return, page, row_frame, section,
+        segmented_fixed, select_row, setting, state_chip, stepper, words,
     },
     settings_nav::SubPage,
     term::{self, Metrics},
@@ -17,7 +17,7 @@ use super::{
 };
 use rex_rune::settings::typography::{BoldItalic, SpacingUnit, Typography};
 use rune::{El, Tx, row, text};
-use rune_kit::IconButton;
+use rune_kit::{IconButton, Switch};
 
 /// A number with its sign, as an adjustment reads: `+20`, `0`, `−3` (a real minus sign).
 fn signed(value: i16) -> String {
@@ -44,6 +44,15 @@ pub fn summary(s: &Workspace) -> String {
             font.spacing_unit.suffix()
         ));
     }
+    if font.ligatures_effective() {
+        parts.push("Ligatures".to_owned());
+    }
+    if font.italic() {
+        parts.push("Italic".to_owned());
+    }
+    if let Some(bold) = font.bold_choice() {
+        parts.push(format!("Bold weight {}", weight_name(bold)));
+    }
     if font.bold_italic != BoldItalic::Both {
         parts.push(font.bold_italic.name().to_owned());
     }
@@ -59,9 +68,150 @@ pub fn summary(s: &Workspace) -> String {
     }
 }
 
+/// What a weight is called: the usual name of each hundred, and the number of any other.
+pub fn weight_name(weight: u16) -> String {
+    match weight {
+        100 => "Thin",
+        200 => "ExtraLight",
+        300 => "Light",
+        400 => "Regular",
+        500 => "Medium",
+        600 => "SemiBold",
+        700 => "Bold",
+        800 => "ExtraBold",
+        900 => "Black",
+        other => return other.to_string(),
+    }
+    .to_owned()
+}
+
+/// The weights a weight list offers, lightest first: the ones the family terminals are
+/// drawn in has, or every hundred when the platform doesn't say which those are, and the
+/// saved weight even where the family lacks it, so the list always shows what is set.
+fn weight_choices(available: &[u16], saved: Option<u16>) -> Vec<u16> {
+    let mut weights = if available.is_empty() {
+        super::fonts::EVERY_HUNDRED.to_vec()
+    } else {
+        available.to_vec()
+    };
+    weights.extend(saved);
+    weights.sort_unstable();
+    weights.dedup();
+    weights
+}
+
+/// A weight as a list names it; one the family's catalog doesn't list says so. That is all
+/// that is known of it: a variable font draws a weight between its listed hundreds exactly,
+/// and a static family its nearest face.
+fn weight_label(weight: u16, available: &[u16]) -> String {
+    let name = weight_name(weight);
+    if available.is_empty() || available.contains(&weight) {
+        name
+    } else {
+        format!("{name} (not listed)")
+    }
+}
+
+/// Font weight on the Terminal page: the weights of the family terminals are drawn in.
+pub(super) fn weight_row(s: &Workspace) -> El {
+    let (font, available) = (&s.settings.terminal.font, s.fonts.weights);
+    let current = font.weight();
+    let weights = weight_choices(available, Some(current));
+    let labels: Vec<String> = weights
+        .iter()
+        .map(|weight| weight_label(*weight, available))
+        .collect();
+    let helper = if available.is_empty() {
+        "This font's weights aren't listed, so the closest it can draw to the one chosen is used."
+    } else if !available.contains(&current) {
+        "This font doesn't list the chosen weight, so the closest it can draw is used."
+    } else {
+        "The weight ordinary text is drawn in."
+    };
+    select_row(
+        "font-weight",
+        "Font weight",
+        helper,
+        &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+        weights.iter().position(|w| *w == current).unwrap_or(0),
+        |s, i, _| {
+            let font = &s.settings.terminal.font;
+            let weights = weight_choices(s.fonts.weights, Some(font.weight()));
+            if let Some(weight) = weights.get(i).copied() {
+                s.edit_typography(|font| font.set_weight(weight));
+            }
+        },
+    )
+}
+
+/// Bold weight: Automatic, or one of the family's weights for text a program marks bold.
+fn bold_weight_row(s: &Workspace) -> El {
+    let (font, available) = (&s.settings.terminal.font, s.fonts.weights);
+    let chosen = font.bold_choice();
+    let weights = weight_choices(available, chosen);
+    let labels: Vec<String> = std::iter::once("Automatic".to_owned())
+        .chain(
+            weights
+                .iter()
+                .map(|weight| weight_label(*weight, available)),
+        )
+        .collect();
+    let helper = match chosen {
+        None => {
+            let (ordinary, drawn) = (font.weight(), font.bold_weight_in(available));
+            let name = weight_name(drawn);
+            let exact = drawn == ordinary.saturating_add(300);
+            if available.is_empty() && exact {
+                format!("Automatic asks for {name}, 300 heavier than ordinary text.")
+            } else if available.is_empty() {
+                // At most 900, so less than 300 heavier from Bold up.
+                format!("Automatic asks for {name}.")
+            } else if drawn <= ordinary || !available.contains(&drawn) {
+                "This font has no heavier weight for Automatic to draw.".to_owned()
+            } else if exact {
+                format!("Automatic draws {name}, 300 heavier than ordinary text.")
+            } else {
+                format!(
+                    "Automatic draws {name}, this font's nearest to 300 heavier than ordinary text."
+                )
+            }
+        }
+        Some(weight) if !available.is_empty() && !available.contains(&weight) => {
+            "This font doesn't list the chosen weight, so the closest it can draw is used."
+                .to_owned()
+        }
+        Some(_) => "The weight of text a program marks bold.".to_owned(),
+    };
+    select_row(
+        "bold-weight",
+        "Bold weight",
+        &helper,
+        &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+        chosen
+            .and_then(|weight| weights.iter().position(|w| *w == weight))
+            .map_or(0, |index| index + 1),
+        |s, i, _| {
+            let chosen = s.settings.terminal.font.bold_choice();
+            let weights = weight_choices(s.fonts.weights, chosen);
+            let weight = i
+                .checked_sub(1)
+                .and_then(|index| weights.get(index).copied());
+            if i == 0 || weight.is_some() {
+                s.edit_typography(|font| font.set_bold_weight(weight));
+            }
+        },
+    )
+}
+
 fn metrics_card(s: &Workspace, inks: &Inks) -> El {
     let font = &s.settings.terminal.font;
     let unit = font.spacing_unit;
+    let ligatures_available = font.ligatures_available();
+    let ligatures_help = if ligatures_available {
+        "Join character sequences in fonts that support them."
+    } else {
+        "Ligatures need character spacing set to 0."
+    };
     card([
         preview(
             s,
@@ -80,38 +230,69 @@ fn metrics_card(s: &Workspace, inks: &Inks) -> El {
                 |s, _| s.edit_typography(|font| font.step_line_height(1)),
             ),
         ),
-        // The value carries its unit, as Line height's does, and the unit has a row of its
-        // own: the two steppers are alone in their slots, so they line up on both edges.
         setting(
             "Character spacing",
-            "Added to the width of every character.",
-            stepper(
-                "char-spacing",
-                format!("{}{}", signed(font.spacing()), unit.suffix()),
-                |s, _| s.edit_typography(|font| font.step_spacing(-1)),
-                |s, _| s.edit_typography(|font| font.step_spacing(1)),
-            ),
-        ),
-        select_row(
-            "char-spacing-unit",
-            "Spacing unit",
             match unit {
-                SpacingUnit::Px => "Points, from \u{2212}3 to +12.",
-                SpacingUnit::Percent => {
-                    "A share of the character's width, from \u{2212}30% to +100%."
-                }
+                SpacingUnit::Px => "Points, from −3 to +12.",
+                SpacingUnit::Percent => "A share of the character's width, from −30% to +100%.",
             },
-            &SpacingUnit::ALL.map(SpacingUnit::name),
-            SpacingUnit::ALL
-                .iter()
-                .position(|choice| *choice == unit)
-                .unwrap_or_default(),
-            |s, i, _| {
-                s.edit_typography(|font| {
-                    font.set_spacing_unit(SpacingUnit::ALL[i.min(SpacingUnit::ALL.len() - 1)])
+            row()
+                .gap(8.)
+                .center_y()
+                .child(
+                    segmented_fixed(
+                        "char-spacing-unit",
+                        76.,
+                        &[
+                            Segment::new("pt").described("Points"),
+                            Segment::new("%").described("Percent"),
+                        ],
+                        Some(usize::from(unit == SpacingUnit::Percent)),
+                        |s, i, _| {
+                            s.edit_typography(|font| font.set_spacing_unit(SpacingUnit::ALL[i]))
+                        },
+                    )
+                    .label("Spacing unit")
+                    .help("Spacing unit in points or percent"),
+                )
+                .child(stepper(
+                    "char-spacing",
+                    format!("{}{}", signed(font.spacing()), unit.suffix()),
+                    |s, _| s.edit_typography(|font| font.step_spacing(-1)),
+                    |s, _| s.edit_typography(|font| font.step_spacing(1)),
+                )),
+        )
+        .key("character-spacing"),
+        setting(
+            "Ligatures",
+            ligatures_help,
+            Switch::new(font.ligatures)
+                .flat()
+                .label("Ligatures")
+                .hide_label()
+                .disabled(!ligatures_available)
+                .on_toggle(|s: &mut Workspace| {
+                    s.edit_typography(|font| font.ligatures = !font.ligatures)
                 })
-            },
+                .build(palette().kit())
+                .append_control_description(ligatures_help)
+                .key("ligatures"),
         ),
+        setting(
+            "Italic",
+            "Slant ordinary text.",
+            Switch::new(font.italic())
+                .flat()
+                .label("Italic")
+                .hide_label()
+                .on_toggle(|s: &mut Workspace| {
+                    s.edit_typography(|font| font.set_italic(!font.italic()))
+                })
+                .build(palette().kit())
+                .append_control_description("Slant ordinary text.")
+                .key("font-italic"),
+        ),
+        bold_weight_row(s),
         select_row(
             "bold-italic",
             "Render bold and italic",
@@ -143,6 +324,7 @@ fn fallback_row(s: &Workspace, index: usize, family: &str, count: usize) -> El {
             .disabled(disabled)
             .on_press(move |s: &mut Workspace, tx: &mut Tx| act(s, &name, tx))
             .build(k)
+            .size(28., 28.)
             .key(key);
         if disabled {
             button
@@ -155,7 +337,7 @@ fn fallback_row(s: &Workspace, index: usize, family: &str, count: usize) -> El {
         .child(
             text((index + 1).to_string())
                 .font(mono(11.5))
-                .color(rgb(muted()))
+                .color(rgb(muted_on_card_inset()))
                 .w(14.),
         )
         .child(words(family, ""));
@@ -210,21 +392,16 @@ fn fallbacks(s: &Workspace) -> El {
             .enumerate()
             .map(|(index, family)| fallback_row(s, index, family, list.len())),
     );
-    let pending = if *list != s.fonts.saved_fallbacks {
-        "The list changed and applies when you reopen the client."
-    } else {
-        "A change to the list applies when you reopen the client."
-    };
     let mut notes = vec![
-        footnote(format!(
-            "{pending} After the list come the bundled IBM Plex Mono and Symbols Nerd Font, then the system's own fallbacks for other scripts and symbols."
-        ))
+        footnote(
+            "Every terminal follows a change to the list at once. After the list come the bundled IBM Plex Mono and Symbols Nerd Font, then the system's own fallbacks for other scripts and symbols.",
+        )
         .key("fallback-note"),
     ];
     if let Some(launch) = &s.fonts.launch_fallbacks {
         notes.push(
             footnote(format!(
-                "This launch was started with --font-fallback, so it uses {} in place of the list.",
+                "This launch was started with --font-fallback, so it uses {} in place of the list until the list changes.",
                 launch.join(", ")
             ))
             .key("fallback-override"),
@@ -254,10 +431,14 @@ impl Workspace {
     /// The cell and text style terminals are drawn with now: the font size, in
     /// points converted to logical pixels, and the typography settings.
     pub fn metrics(&self) -> Metrics {
-        term::metrics_for(
+        let mut metrics = term::metrics_in(
             self.settings.font_size * super::platform::fonts::PT_TO_PX,
             &self.settings.terminal.font,
-        )
+            self.fonts.weights,
+        );
+        metrics.ligatures = metrics.ligatures
+            && super::fonts::primary_covers_ascii(self.fonts.drawn(), metrics.style);
+        metrics
     }
 
     /// The cell changed (the font size, the line height or the character spacing): every
@@ -314,6 +495,8 @@ impl Workspace {
             None => "fallback-add".to_owned(),
         };
         tx.focus(next, tx.focus_visible());
+        self.fonts.launch_fallbacks = None;
+        self.apply_fonts(tx);
         self.save();
     }
 
@@ -336,6 +519,8 @@ impl Workspace {
         } else if to + 1 == list.len() {
             tx.focus(format!("fallback-up:{family}"), tx.focus_visible());
         }
+        self.fonts.launch_fallbacks = None;
+        self.apply_fonts(tx);
         self.save();
     }
 }

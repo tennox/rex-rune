@@ -4,7 +4,7 @@ use ghostty_vt::{
     RenderState, Terminal,
     render::{CellIterator, CursorVisualStyle, Dirty, RowIterator},
     style::{RgbColor, StyleColor},
-    terminal::{Mode, Point, PointCoordinate},
+    terminal::{ClipboardWritePolicy, Mode, Point, PointCoordinate},
 };
 use serde_json::Value;
 use std::{
@@ -254,11 +254,16 @@ impl TerminalStream {
             let Some((mut terminal, rest)) = self.snapshot.push(bytes)? else {
                 return Ok(());
             };
+            // Rex owns the PTY and clipboard events. This decoder only mirrors its output.
+            terminal.set_clipboard_write_policy(ClipboardWritePolicy::Deny);
+            terminal.set_size_reports(false);
+            drop(terminal.events());
             graphics::configure(&mut terminal)?;
             // A restored terminal has the server's default cursor, a block.
             if self.cursor_style != CursorShape::Block {
                 set_default_cursor(&mut terminal, self.cursor_style)?;
             }
+            read_steady_requests(&mut terminal)?;
             self.terminal = Some(terminal);
             self.snapshot_count += 1;
             tail = rest;
@@ -272,7 +277,12 @@ impl TerminalStream {
         parser.feed_with(bytes, |chunk| {
             let value = match chunk {
                 Chunk::Output(output) => {
-                    terminal.vt_write(output);
+                    // The VT parser retains partial sequences across writes. Limit the
+                    // bytes per drain so even one large feed cannot build a large queue.
+                    for bytes in output.chunks(4096) {
+                        terminal.vt_write(bytes);
+                        drop(terminal.events());
+                    }
                     return Ok(());
                 }
                 Chunk::Metadata(value) => value,
@@ -290,12 +300,14 @@ impl TerminalStream {
                             .filter(|v| (1..=65535).contains(v))
                             .ok_or_else(|| anyhow::anyhow!("invalid resize rows"))?
                             as u16;
-                        terminal.resize(
+                        let resized = terminal.resize(
                             cols,
                             rows,
                             value["cell_width_px"].as_u64().unwrap_or(0) as u32,
                             value["cell_height_px"].as_u64().unwrap_or(0) as u32,
-                        )?;
+                        );
+                        drop(terminal.events());
+                        resized?;
                     }
                     Some("theme") => {
                         terminal.set_default_fg_color(parse_color(value["foreground"].as_str()))?;
@@ -377,6 +389,17 @@ pub fn set_default_cursor(terminal: &mut Terminal, shape: CursorShape) -> Result
     Ok(())
 }
 
+/// Make this client's copy of a terminal tell a program's request for a steady cursor from
+/// no request at all. Ghostty's cursor does not blink by default, so mode 12 alone reads the
+/// same either way; with blinking as the copy's default, mode 12 is off only after a steady
+/// DECSCUSR shape (2, 4 or 6), which a snapshot restores too, or a mode 12 reset on the live
+/// stream. [`Frame::cursor_steady`] is that reading. A local choice, like
+/// [`set_default_cursor`]: nothing on the server changes.
+pub fn read_steady_requests(terminal: &mut Terminal) -> Result<()> {
+    terminal.set_default_cursor_blink(Some(true))?;
+    Ok(())
+}
+
 /// The cursor shape a program asked for with DECSCUSR (or Ghostty's hollow block).
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum CursorShape {
@@ -399,6 +422,17 @@ pub struct Cell {
     /// The cell's OSC 8 hyperlink target.
     pub link: Option<Arc<str>>,
 }
+
+impl Cell {
+    /// Whether a style or link boundary separates this cell from the one before it.
+    pub fn breaks_ligature_after(&self, previous: &Self) -> bool {
+        self.fg != previous.fg
+            || self.bg != previous.bg
+            || self.style != previous.style
+            || self.link != previous.link
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub cols: u16,
@@ -421,6 +455,9 @@ pub struct Frame {
     pub prompt_anchor: bool,
     pub cursor_color: u32,
     pub cursor_shape: CursorShape,
+    /// The program asked for a cursor that does not blink (see [`read_steady_requests`]).
+    /// Whether an unasked cursor blinks is this client's Blink speed setting.
+    pub cursor_steady: bool,
     /// The program asked for mouse reports (DEC 9, 1000, 1002 or 1003).
     pub mouse_tracking: bool,
     /// The terminal is using its alternate screen.
@@ -553,17 +590,24 @@ impl Frame {
         lines.join("\n")
     }
 }
-/// One cell's contribution to a row's hash: everything the grid's drawing reads from
-/// it. This is the one definition, so [`Frame::row_hashes`] and the view agree.
+/// One cell's contribution to the plain row hash in [`Frame::row_hashes`].
 pub fn cell_hash(cell: &Cell, h: &mut impl std::hash::Hasher) {
     use std::hash::Hash;
     cell.text.hash(h);
-    (cell.fg, cell.bg, cell.underline_color, cell.spacer_tail).hash(h);
+    (
+        cell.fg,
+        cell.bg,
+        cell.explicit_bg,
+        cell.underline_color,
+        cell.spacer_tail,
+    )
+        .hash(h);
     let s = &cell.style;
     (
         s.bold,
         s.italic,
         s.faint,
+        s.inverse,
         s.strikethrough,
         s.underline,
         s.overline,
@@ -679,13 +723,13 @@ impl Renderer {
             cursor_at,
             prompt_anchor: false,
             cursor_color: snapshot.cursor_color()?.map(rgb).unwrap_or(fg),
-            // Blinking is ignored: terminal content never animates.
             cursor_shape: match snapshot.cursor_visual_style()? {
                 CursorVisualStyle::Bar => CursorShape::Bar,
                 CursorVisualStyle::Underline => CursorShape::Underline,
                 CursorVisualStyle::BlockHollow => CursorShape::Hollow,
                 _ => CursorShape::Block,
             },
+            cursor_steady: !snapshot.cursor_blinking()?,
             mouse_tracking: terminal.is_mouse_tracking()?,
             alt_screen: terminal.active_screen()? == ghostty_vt::screen::Screen::Alternate,
             alternate_scroll: terminal.mode(Mode::ALT_SCROLL)?,
@@ -1226,6 +1270,60 @@ mod tests {
             assert!(stream.text().unwrap().contains("beforeAFTER"));
             assert_eq!(stream.terminal.as_ref().unwrap().cols().unwrap(), 30);
         }
+    }
+
+    #[test]
+    fn mirror_discards_vt_events_without_changing_the_frame() {
+        let source = Terminal::new(ghostty_vt::TerminalOptions {
+            cols: 20,
+            rows: 3,
+            ..Default::default()
+        })
+        .unwrap();
+        let snapshot = ghostty_vt::snapshot::encode(&source).unwrap();
+        let mut stream = TerminalStream::new(42);
+        stream.feed(&snapshot).unwrap();
+        assert!(!stream.terminal.as_ref().unwrap().has_events());
+
+        let mut output = vec![b'\x07'; 4095];
+        // Put both a UTF-8 scalar and an escape sequence across a write boundary.
+        output.extend_from_slice("界".as_bytes());
+        output.resize(8191, b'\x07');
+        output.extend_from_slice(b"\x1b[31mred\x1b[0m");
+        let reports = b"\x07\x1b]2;title\x07\x1b]7;file:///tmp\x07\x1b]52;c;Y29weQ==\x07\x1b]9;4;1;50\x07\x1b]777;notify;title;body\x07\x1b[6n\x1b[18t";
+        output.extend_from_slice(&reports.repeat(1024));
+        output.extend_from_slice(b"\x1b[?2048h\x1b[?2026h");
+
+        let mut unchunked = SnapshotBuffer::default()
+            .push(&snapshot)
+            .unwrap()
+            .unwrap()
+            .0;
+        unchunked.vt_write(&output);
+        assert!(
+            unchunked.events().count() > 8192,
+            "fixture produces many events"
+        );
+        stream.feed(&output).unwrap();
+        assert!(!stream.terminal.as_ref().unwrap().has_events());
+        assert!(stream.sync_output().unwrap());
+
+        unchunked.resize(30, 4, 8, 16).unwrap();
+        assert!(unchunked.has_events(), "resize produces a size report");
+        stream
+            .feed(
+                b"\x1b_rex1;42;{\"type\":\"resize\",\"cols\":30,\"rows\":4,\"cell_width_px\":8,\"cell_height_px\":16}\x1b\\",
+            )
+            .unwrap();
+        assert!(!stream.sync_output().unwrap());
+        let mirror = stream.terminal.as_ref().unwrap();
+        assert!(!mirror.has_events());
+
+        let expected = Renderer::new().unwrap().frame(&unchunked).unwrap();
+        let actual = Renderer::new().unwrap().frame(mirror).unwrap();
+        assert_eq!(actual.cells, expected.cells);
+        assert_eq!(actual.cursor, expected.cursor);
+        assert_eq!(actual.cell_pixels, expected.cell_pixels);
     }
 
     #[test]

@@ -81,8 +81,53 @@ impl RuntimeCore {
     ) {
         for link in links {
             let result = open(&mut self.host, &link);
+            #[cfg(target_arch = "wasm32")]
+            if link.same_tab && result.is_ok() && self.host.open_urls_natively
+                && let Some(href) = crate::platform::web::current_url()
+            {
+                self.sync_programmatic_url(&href);
+            }
             if let Some(f) = link.opened.as_ref().and_then(crate::open_url::Opened::take) {
                 self.url_opened(f, result);
+            }
+        }
+    }
+
+    /// Applies queued `Tx::push_url` / `Tx::replace_url` requests: mutates browser history on
+    /// live `wasm32` pages, resolves and records them in headless runs, and no-ops on live native
+    /// windows or offscreen renders.
+    pub(crate) fn apply_history_urls(&mut self, requests: Vec<crate::open_url::HistoryRequest>) {
+        if crate::compose::offscreen_dialogs_suppressed() {
+            return;
+        }
+        for req in requests {
+            if !self.host.open_urls_natively {
+                if let Ok(resolved) = crate::platform::web_history::resolve_same_origin(
+                    self.host.current_url(),
+                    &req.url,
+                ) {
+                    self.set_current_url(Some(&resolved));
+                    self.host.push_history_request(crate::open_url::HistoryRequest {
+                        url: resolved,
+                        action: req.action,
+                    });
+                }
+                continue;
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let res = match req.action {
+                    crate::open_url::HistoryAction::Push => crate::platform::web::push_url_resolved(&req.url),
+                    crate::open_url::HistoryAction::Replace => crate::platform::web::replace_url_resolved(&req.url),
+                };
+                match res {
+                    Ok(resolved) => {
+                        self.sync_programmatic_url(&resolved);
+                    }
+                    Err(err) => {
+                        eprintln!("{}", crate::open_url::format_failure_log(&req.url, false, &err));
+                    }
+                }
             }
         }
     }
@@ -134,11 +179,23 @@ impl RuntimeCore {
         self.motion.anim_sources()
     }
 
+    /// Whether the last frame stayed animating solely because deferred text shaping
+    /// (`AnimSource::TEXT_FILL`) still has waiting offscreen paragraphs, with no other flagged or
+    /// unflagged animation source active.
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+    #[inline]
+    pub(crate) fn text_fill_only_animating(&self) -> bool {
+        self.animating
+            && self.motion.anim_sources() == AnimSource::TEXT_FILL
+            && !self.motion.non_text_fill_animating()
+    }
+
     #[inline]
     pub(crate) fn take_launch_trace_events(&mut self) -> Vec<flights::LaunchTraceEvent> {
         self.motion.take_launch_trace_events()
     }
 
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     #[inline]
     pub(crate) fn rewind(&self) -> Option<&crate::rewind::Rewind> {
         self.motion.rewind()
@@ -150,9 +207,28 @@ impl RuntimeCore {
         self.motion.text_flight_count()
     }
 
-    // --- Keyboard state test accessor (`self.kbd` is private to `crate::runtime`) ---
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_anim_state_for_test(
+        &mut self,
+        animating: bool,
+        sources: u16,
+        non_text_fill: bool,
+    ) {
+        self.animating = animating;
+        self.motion.set_anim_sources(sources);
+        self.motion.set_non_text_fill_animating(non_text_fill);
+    }
 
     #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_relayout_for_test(&mut self, relayout: bool) {
+        self.commit.relayout = relayout;
+    }
+
+    // --- Keyboard state test accessor (`self.kbd` is private to `crate::runtime`) ---
+
+    #[cfg(any(test, target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn native_view_focus_owner(&self) -> crate::native_view::focus::KeyboardOwner {
         self.kbd.native_view_focus.owner()
@@ -165,9 +241,13 @@ impl RuntimeCore {
         self.commit.take_commit_why()
     }
 
-    #[inline]
-    pub(crate) fn clear_commit_why(&mut self) {
+    /// Reset once per recorded frame, across all its timer and settle passes.
+    pub(crate) fn begin_motion_gate_frame(&mut self) {
         self.commit.clear_commit_why();
+        for st in self.scroll.scrolls.values_mut() {
+            st.frame_keep_y = 0.0;
+            st.frame_scroll_motion = st.user_direct;
+        }
     }
 
     #[inline]
@@ -222,6 +302,7 @@ impl RuntimeCore {
         self.tree.blank_leaves()
     }
 
+    #[cfg(feature = "media")]
     #[inline]
     pub(crate) fn videos(&self) -> HashMap<String, crate::video::Snapshot> {
         self.tree.videos()
@@ -246,11 +327,13 @@ impl RuntimeCore {
         self.paint.materials()
     }
 
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     #[inline]
     pub(crate) fn icon_aprons(&self) -> &[[u32; 3]] {
         self.paint.icon_aprons()
     }
 
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     #[inline]
     pub(crate) fn enable_paint_rank(&mut self) {
         self.paint.enable_paint_rank();

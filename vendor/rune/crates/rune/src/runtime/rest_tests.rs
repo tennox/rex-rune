@@ -471,7 +471,6 @@ fn rest_shrinks_motion_and_paint_collections_and_prunes_dead_entries() {
     );
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops() {
     use crate::pixels::{Backing, Pixels};
@@ -542,7 +541,13 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     let commits_before = rt.stats.commits;
     let page0_height = rt.core().images.pages[0].height;
     let memo_before = rt.core().commit.memo_len();
-    assert!(memo_before >= 400, "cold memos stay warm within COLD_GRACE_COMMITS before trim");
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert_eq!(
+        memo_before, 400,
+        "desktop cold memos stay warm up to COLD_MAX_ENTRIES (2048) within COLD_GRACE_COMMITS: {memo_before}",
+    );
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    assert!((200..=256).contains(&memo_before), "cold memos stay warm up to COLD_MAX_ENTRIES within COLD_GRACE_COMMITS before trim: {memo_before}");
     rt.core_mut().images.clear_page_uploads(0);
 
     rt.core_mut().trim_unused();
@@ -550,13 +555,29 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     assert!(!rt.core().commit.dirty, "trim_unused must not mark the view dirty");
     assert_eq!(rt.stats.commits, commits_before, "trim_unused must not trigger a commit");
     assert_eq!(rt.core().commit.memo_len(), memo_before, "trim_unused preserves in-grace cold memos");
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert!(
+        rt.core().text.cached_layout_count() >= 400,
+        "desktop active trim keeps recent inactive-tab text layouts warm within STALE_BYTES: {}",
+        rt.core().text.cached_layout_count(),
+    );
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     assert!(rt.core().text.cached_layout_count() <= 4, "stale text layouts dropped: {}", rt.core().text.cached_layout_count());
     assert!(rt.core().tree.path_ids.len() < 32, "exited paths pruned: {}", rt.core().tree.path_ids.len());
     assert_eq!(rt.core().images.pages.len(), 1, "only pinned image's page stays live");
-    assert_eq!(rt.core().images.pages[0].height, page0_height, "active trim skips shrink_to_fit_rows");
+    assert!(page0_height >= crate::pixels::IMAGE_PAGE_START_ROWS * 4);
+    assert_eq!(
+        rt.core().images.pages[0].height,
+        crate::pixels::IMAGE_PAGE_START_ROWS,
+        "active trim shrinks 4x oversized shelf page back to its used row bucket",
+    );
     assert!(rt.core().images.has_slot(&pinned_check, 0), "shown image slot stays pinned");
     assert!(!rt.core().images.has_slot(&stale_check, 0), "unshown image slots evicted");
-    assert_eq!(rt.core().images.pages[0].dirty, None, "active trim triggers no full re-upload");
+    assert_eq!(
+        rt.core().images.pages[0].dirty,
+        Some((0, crate::pixels::IMAGE_PAGE_START_ROWS)),
+        "shrunk shelf page marks compacted rows for re-upload",
+    );
     assert_eq!(rt.core().images.cpu_bytes(), 0, "Backing::Gpu retains zero CPU page bytes");
 
     // Continuous 120 Hz loop animation continues smoothly with no rebuild or stall.
@@ -744,11 +765,8 @@ fn runtime_rest_evicts_offscreen_text_quads_and_keeps_visible_text_warm() {
     assert!(quads_before >= 10, "expected top + scrolled paragraphs cached, got {quads_before}");
 
     // Active soft trim_unused() keeps off-screen mounted text quads warm while scrolling.
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        rt.core_mut().trim_unused();
-        assert_eq!(rt.paint.text_quads.len(), quads_before);
-    }
+    rt.core_mut().trim_unused();
+    assert_eq!(rt.paint.text_quads.len(), quads_before);
 
     let before_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
 
@@ -817,7 +835,7 @@ fn runtime_rest_preserves_visible_glyph_cache_after_paint_keep_and_text_quads_fr
     // Trigger an unrelated visual change so glyph_cache.frame advances while every visible
     // paragraph is served from PaintKeep / TextQuads without calling GlyphCache.
     let flat_before_tick = rt.text.glyph_cache.flattened;
-    rt.update(|s, _| s.badge = true);
+    rt.update(|s, tx| { s.badge = true; tx.instant(); });
     rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.text.glyph_cache.flattened, flat_before_tick,
@@ -938,4 +956,37 @@ fn release_hidden_frees_atlas_text_layout_and_paint_caches_and_rebuilds_cleanly(
     rt.frame(1.0 / 60.0);
     assert_eq!(bytemuck::cast_slice::<_, u8>(&rt.instances), before_reopen_inst.as_slice());
     assert_eq!(rt.paint.keep_check_mismatches(), 0);
+}
+
+#[test]
+fn release_hidden_triggers_reload_for_released_gpu_only_pixels() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::pixels::{Backing, Pixels};
+
+    let px = Pixels::from_rgba_gpu_only(32, 16, [40, 120, 220, 255].repeat(32 * 16));
+    let reloads = Arc::new(AtomicUsize::new(0));
+    let reloads_cb = Arc::clone(&reloads);
+    px.on_reload(move |_| {
+        reloads_cb.fetch_add(1, Ordering::SeqCst);
+    });
+    let mut rt = Runtime::new(
+        px.clone(),
+        |p: &Pixels, _: &mut Cx<Pixels>| el().size(32.0, 16.0).pixels(p),
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().images.set_backing(Backing::Gpu);
+    rt.frame(0.0);
+    for idx in 0..rt.core().images.pages.len() {
+        rt.core_mut().images.drain_page_uploads(idx, false, |_, _, _, _, _| {});
+    }
+    assert!(px.with_rgba(|_, _, _| ()).is_none(), "GPU upload drops CPU bytes");
+    assert!(!px.needs_reload());
+    assert_eq!(reloads.load(Ordering::SeqCst), 0);
+
+    rt.core_mut().release_hidden();
+
+    assert!(px.needs_reload(), "release_hidden must latch reload for released GPU-only Pixels");
+    assert_eq!(reloads.load(Ordering::SeqCst), 1, "on_reload must fire once on release_hidden");
 }

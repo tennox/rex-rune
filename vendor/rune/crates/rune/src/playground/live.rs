@@ -55,9 +55,14 @@ pub(super) trait SceneOps {
 static REPLAY_ONLY: &[(char, &str)] = &[('r', "Replay")];
 
 fn order_triggers(mut keys: Vec<(char, &'static str)>) -> Vec<(char, &'static str)> {
-    let replay = keys.iter().position(|(k, _)| *k == 'r').map_or(('r', "Replay"), |i| keys.remove(i));
-    keys.insert(0, replay);
-    keys
+    if let Some(i) = keys.iter().position(|(k, _)| *k == 'r') {
+        keys[..=i].rotate_right(1);
+        return keys;
+    }
+    let mut out = Vec::with_capacity(keys.len() + 1);
+    out.push(('r', "Replay"));
+    out.extend(keys);
+    out
 }
 
 /// Non-generic playground UI state, story metadata, navigation, chrome and own-state stages.
@@ -411,12 +416,11 @@ impl LiveCore {
             let Some(own) = self.own_slot_mut(self.selected) else { return };
             if own.stage.is_some() { return; }
             let (stage, setup) = crate::with_scene_setup(|| {
-                crate::with_scene_clock(scene_clock, || own.story.init(ops.real(), variant))
+                crate::with_scene_clock(scene_clock, || own.story.init(ops.real(), variant, scene_clock.now))
             });
             own.stage = Some(stage);
             if !setup.is_empty() { self.pending_scene_setup = Some(setup); }
         }
-        self.trigger('r', ops);
     }
 
     /// Queues the open story's trigger on `key`, to run at the next poll from now.
@@ -484,15 +488,16 @@ impl<S: 'static> SceneOps for SceneSession<'_, S> {
         let (_, f) = self.stage.scenes[selected];
         let (init, fresh) = (self.stage.init, self.stage.fresh);
         let variant = self.stage.scene_variant(selected, variant);
-        let (state, setup) = crate::with_scene_setup(|| {
+        let replay = self.stage.triggers.iter().find(|(i, t)| *i == selected && t.key == 'r').map(|(_, t)| t);
+        let (scene, setup) = crate::with_scene_setup(|| {
             crate::with_scene_clock(clock, || {
                 let mut s = fresh.map_or_else(init, |fresh| fresh(self.real));
                 f(&mut s);
                 if let Some(variant) = variant { variant(&mut s); }
-                s
+                Staged::start(s, replay, clock.now)
             })
         });
-        self.stage.scene = Some(Box::new(Staged::new(state)));
+        self.stage.scene = Some(Box::new(scene));
         setup
     }
 
@@ -527,7 +532,7 @@ impl<S: 'static> std::ops::Deref for Live<S> {
 }
 
 impl<S: 'static> Live<S> {
-    pub(super) fn new(playground: Playground<S>, spec: &crate::AppSpec<S>, menu: bool) -> Self {
+    pub(crate) fn new(playground: Playground<S>, spec: &crate::AppSpec<S>, menu: bool) -> Self {
         let Playground { pages, triggers, sides, stages, sizes, shortcut, bar, enabled: _, scenes: show, fresh, keep, variants, typing, dark: app_dark, folds, widths, group_order } = playground;
         let scene_names: Vec<&'static str> = spec.scenes.iter().map(|(name, _)| *name).collect();
         let mut live_pages = Vec::with_capacity(pages.len());

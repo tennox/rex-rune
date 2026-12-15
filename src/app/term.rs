@@ -36,6 +36,8 @@ use std::{
 
 #[cfg(test)]
 mod image_cache_tests;
+#[cfg(test)]
+mod ligature_tests;
 pub mod preview;
 #[cfg(test)]
 mod selection_tests;
@@ -197,7 +199,11 @@ pub struct Metrics {
     /// Whether the bold and the italic attributes programs set are drawn (Settings →
     /// Terminal → Advanced font settings → Render bold and italic).
     pub bold: bool,
+    /// The weight bold text is drawn in where it is drawn (Bold weight); ordinary text's
+    /// weight is the style's.
+    pub bold_weight: f32,
     pub italic: bool,
+    pub ligatures: bool,
     /// How far right of its cell's edge a glyph starts: half the character spacing, so the
     /// space added to a cell is shared between its two sides.
     pub inset: f32,
@@ -208,6 +214,7 @@ pub struct Metrics {
 }
 
 const FEATURES: &str = "'liga' 0, 'calt' 0, 'clig' 0, 'kern' 0";
+const LIGATURE_FEATURES: [([u8; 4], u16); 3] = [(*b"liga", 1), (*b"calt", 1), (*b"clig", 1)];
 
 /// The cell and text style at `size` points with the typography settings at their
 /// defaults, converting points to logical pixels as `Workspace::metrics` does.
@@ -219,16 +226,24 @@ pub fn metrics(size: f32) -> Metrics {
     )
 }
 
-/// The cell and text style at `size` under `font`. The cell is the primary face's advance
-/// plus the character spacing, by the row height the size gives scaled by the line height
-/// setting; sprites and decorations are drawn from the cell, so they follow both.
+/// [`metrics_in`] for a family whose weights are not known: Automatic bold is the ordinary
+/// weight plus 300.
+#[cfg(test)]
 pub fn metrics_for(size: f32, font: &Typography) -> Metrics {
+    metrics_in(size, font, &[])
+}
+
+/// The cell and text style at `size` under `font`, in a primary family that has the weights
+/// `weights`. The cell is the primary face's advance at the ordinary weight plus the
+/// character spacing, by the row height the size gives scaled by the line height setting;
+/// sprites and decorations are drawn from the cell, so they follow both.
+pub fn metrics_in(size: f32, font: &Typography, weights: &[u16]) -> Metrics {
     let natural = (size * 1.4).ceil();
     let height = (natural * font.line_scale()).ceil().max(1.);
-    let mut base = TextStyle::new(size, if font.style.bold() { 700. } else { 400. })
+    let mut base = TextStyle::new(size, f32::from(font.weight()))
         .lh(height)
         .features(FEATURES);
-    if font.style.italic() {
+    if font.italic() {
         base = base.italic();
     }
     // The mono slot keeps the primary face first and supplies missing glyphs from fallbacks.
@@ -251,7 +266,9 @@ pub fn metrics_for(size: f32, font: &Typography) -> Metrics {
         },
         px: 1.,
         bold: font.bold_italic.bold(),
+        bold_weight: f32::from(font.bold_weight_in(weights)),
         italic: font.bold_italic.italic(),
+        ligatures: font.ligatures_effective(),
         inset: spacing / 2.,
         leading: ((height - natural) / 2.).floor(),
     }
@@ -564,6 +581,32 @@ impl Term {
         } else {
             None
         }
+    }
+
+    /// Whether this pane, while it has the keyboard, draws a cursor that may blink: its
+    /// program's own cursor, unless the program asked for a steady one and `forced` (Force
+    /// style) does not overrule it. Not copy mode's cursor, not a cursor the program hid or
+    /// one scrolled out of view, not one beyond this pane's edge (a wider terminal another
+    /// client sizes), and not while the find field has the keys.
+    pub fn cursor_may_blink(&self, forced: bool, cell: (f32, f32)) -> bool {
+        !self.search.as_ref().is_some_and(|edit| edit.focused)
+            && self.display_frame().is_some_and(|frame| {
+                let rows = self.visible_rows(cell);
+                let start = frame.display_row_start(rows);
+                let drawn = frame.cursor.is_some_and(|(x, y)| {
+                    usize::from(x) < self.visible_cols(cell)
+                        && (start..start + rows).contains(&usize::from(y))
+                });
+                frame.copy.is_none() && drawn && (forced || !frame.cursor_steady)
+            })
+    }
+
+    /// Where the cursor is and what its row holds. A change to either is activity at the
+    /// cursor, which a blinking cursor is drawn for at once.
+    pub fn cursor_mark(&self) -> Option<((u16, u16), u64)> {
+        let frame = self.frame.as_ref()?;
+        let at = frame.cursor?;
+        Some((at, *frame.row_hashes.get(usize::from(at.1))?))
     }
 
     /// When this pane stops waiting for a frame at its size and draws anyway, while it waits.
@@ -1164,9 +1207,34 @@ impl RunStyle {
     }
 }
 
-fn glyph_run(content: String, style: RunStyle, x: f32, y: f32, m: &Metrics) -> El {
+fn glyph_run(content: String, style: RunStyle, x: f32, y: f32, wide: bool, m: &Metrics) -> El {
     let font = face(m, style.bold, style.italic);
     let color = rgb(style.fg);
+    if m.inset != 0. && !content.is_ascii() {
+        // Rune centres fallback glyphs within the tracked advance, but leaves
+        // matching advances alone. Shape at zero spacing and centre that result
+        // in the terminal's one or two columns, including under a block cursor.
+        let columns = if wide { 2. } else { 1. };
+        let inset = columns * m.inset;
+        let glyph = text(content).nowrap().font(font.tracking(0.)).color(color);
+        if !style.strike {
+            return glyph.absolute(x + inset, y);
+        }
+        // Let Rune strike one tracked ASCII space per column in the primary
+        // face, starting at the same inset as an adjacent ASCII segment.
+        let spaces = if wide { "  " } else { " " };
+        let strike = text(spaces)
+            .a11y_hidden()
+            .nowrap()
+            .font(font)
+            .color(color)
+            .strike(0, spaces.len(), Some(color));
+        return el()
+            .absolute(x, y)
+            .size(columns * m.cell.0, m.cell.1)
+            .child(glyph.absolute(inset, 0.))
+            .child(strike.absolute(m.inset, 0.));
+    }
     let len = content.len();
     let mut e = text(content);
     if style.strike {
@@ -1175,8 +1243,8 @@ fn glyph_run(content: String, style: RunStyle, x: f32, y: f32, m: &Metrics) -> E
     e.nowrap().font(font).color(color).absolute(x + m.inset, y)
 }
 
-/// (ASCII character, bold, italic, grid style, cell width, fonts) → advances one cell.
-type FitCache = std::collections::HashMap<(char, bool, bool, u64, u32, u64), bool>;
+/// (ASCII character, the face it is drawn in, cell width, fonts) → advances one cell.
+type FitCache = std::collections::HashMap<(char, u64, u32, u64), bool>;
 
 thread_local! {
     /// Even ASCII needs a width check: the grid can be set in a proportional font.
@@ -1187,7 +1255,7 @@ thread_local! {
 fn face(m: &Metrics, bold: bool, italic: bool) -> TextStyle {
     let mut font = m.style;
     if bold && m.bold {
-        font.weight = 700.;
+        font.weight = m.bold_weight;
     }
     if italic && m.italic {
         font = font.italic();
@@ -1196,22 +1264,24 @@ fn face(m: &Metrics, bold: bool, italic: bool) -> TextStyle {
 }
 
 fn fits_cell(ch: char, bold: bool, italic: bool, m: &Metrics) -> bool {
-    let (bold, italic) = (bold && m.bold, italic && m.italic);
+    // The face itself is the key: a new bold weight is another face to measure, with
+    // the family and the cell as they were.
+    let font = face(m, bold, italic);
     let fits = || {
         let mut utf8 = [0; 4];
-        let advance = rune::text::advance(ch.encode_utf8(&mut utf8), face(m, bold, italic));
+        let advance = rune::text::advance(ch.encode_utf8(&mut utf8), font);
         (advance - m.cell.0).abs() < 0.01
     };
     // Fallback arrival clears Rune's row memos but doesn't advance font_epoch().
     if !ch.is_ascii() {
-        return fits();
+        // A spaced segment shares one inset and tracking. Give non-ASCII
+        // cells their own origin in glyph_run instead.
+        return m.inset == 0. && fits();
     }
     let mut style = DefaultHasher::new();
-    m.style.hash(&mut style);
+    font.hash(&mut style);
     let key = (
         ch,
-        bold,
-        italic,
         style.finish(),
         m.cell.0.to_bits(),
         rune::text::font_epoch(),
@@ -1223,6 +1293,9 @@ fn fits_cell(ch: char, bold: bool, italic: bool, m: &Metrics) -> bool {
 /// per style change, so colours and weights never add elements.
 struct Segment {
     col: usize,
+    ligate: bool,
+    /// The weight of a bold span (`Metrics::bold_weight`).
+    bold_weight: f32,
     text: String,
     spans: Vec<Span>,
     strikes: Vec<(usize, usize, u32)>,
@@ -1231,9 +1304,11 @@ struct Segment {
 }
 
 impl Segment {
-    fn new(col: usize) -> Self {
+    fn new(col: usize, ligate: bool, bold_weight: f32) -> Self {
         Self {
             col,
+            ligate,
+            bold_weight,
             text: String::new(),
             spans: Vec::new(),
             strikes: Vec::new(),
@@ -1249,7 +1324,7 @@ impl Segment {
                 let mut span = Span::new(self.start, end);
                 span.color = Some(color);
                 if style.bold {
-                    span.weight = Some(700.);
+                    span.weight = Some(self.bold_weight);
                 }
                 span.italic = style.italic;
                 self.spans.push(span);
@@ -1268,6 +1343,7 @@ impl Segment {
         self.text.push_str(text);
     }
     fn finish(mut self, m: &Metrics) -> Option<El> {
+        let style = self.style;
         self.close_span();
         // Trailing blanks need no glyph: underlines and overlines are drawn on their own.
         while self.text.ends_with(' ')
@@ -1284,16 +1360,47 @@ impl Segment {
         if self.text.trim().is_empty() && self.strikes.is_empty() {
             return None;
         }
+        let feature_span = if self.ligate
+            && self.text.len() > 1
+            && style.is_some_and(|s| {
+                let font = face(m, s.bold, s.italic);
+                rune::text::ascii_metrics(font)
+                    .is_some_and(|(_, width, fixed)| fixed && (width - m.cell.0).abs() < 0.01)
+            }) {
+            ligature_span(&self.text, &self.spans, m)
+        } else {
+            None
+        };
         let mut e = rich(self.text, self.spans)
             // The server owns line breaks. Fractional-DPI rounding must not wrap a run again.
             .nowrap()
             .font(m.style)
             .absolute(self.col as f32 * m.cell.0 + m.inset, 0.);
+        if let Some(features) = feature_span {
+            e = e.span_style(features);
+        }
         for (a, b, fg) in self.strikes {
             e = e.strike(a, b, Some(rgb(fg)));
         }
         Some(e)
     }
+}
+
+/// Rune's mono style disables ligatures at element level. An explicit range overrides
+/// those three features, keeping kern off. Leave the run plain if the font changes its width.
+fn ligature_span(text: &str, spans: &[Span], m: &Metrics) -> Option<rune::SpanStyle> {
+    let features = rune::SpanStyle::new(0, text.len()).features(LIGATURE_FEATURES);
+    let (_, plain) = rune::text::content_widths(text, spans, m.style);
+    let (_, advance) = rune::text::content_widths_styled(
+        text,
+        spans,
+        std::slice::from_ref(&features),
+        m.style,
+        rune::text::RichLayoutOptions::default(),
+    );
+    // Both layouts sum actual glyph advances. Multiplying a single cell advance does
+    // not accumulate the rounding error of a long run of those advances.
+    ((advance - plain).abs() <= plain * (8. * f32::EPSILON)).then_some(features)
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq)]
@@ -1312,6 +1419,17 @@ struct Marks<'a> {
     /// they can be rounded: top-left, top-right, bottom-right, bottom-left.
     corners: [bool; 4],
     search: &'a [(usize, usize, bool)],
+    cursor: Option<usize>,
+    echo_from: Option<usize>,
+}
+
+impl Marks<'_> {
+    fn unligated_at(&self, col: usize) -> bool {
+        self.cursor == Some(col)
+            || self.echo_from.is_some_and(|start| col >= start)
+            || self.selection.is_some_and(|(a, b)| (a..=b).contains(&col))
+            || self.search.iter().any(|&(a, b, _)| (a..=b).contains(&col))
+    }
 }
 
 /// The outer corners of one row's selection `on`, given the rows above and below it: a
@@ -1380,6 +1498,18 @@ fn selected_colors(colors: &TermColors, text: u32, ground: u32) -> (u32, u32) {
     }
 }
 
+/// How a cell's background is drawn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellPaint {
+    /// Not at all: the pane's own background shows, translucent with the window's.
+    Ground,
+    /// An opaque fill.
+    Opaque(u32),
+    /// A fill that keeps the window's background opacity (Background opacity for coloured
+    /// cells), drawn `SrcAtop` over the pane's background.
+    Translucent(u32),
+}
+
 /// The server's default background for a row and the colour this client draws it as.
 #[derive(Clone, Copy)]
 struct RowBg {
@@ -1427,21 +1557,35 @@ fn row_pass(
         .motion(STILL);
     // Images below text belong between the background and glyph passes.
     if pass != RowPass::Text {
+        let mut translucent_bgs: Vec<El> = Vec::new();
         let mut start = 0;
         while start < cells.len() {
-            let bg = cells[start].bg;
+            let paint = colors.paint(&cells[start], frame_bg, body);
             let mut end = start + 1;
-            while end < cells.len() && cells[end].bg == bg {
+            while end < cells.len() && colors.paint(&cells[end], frame_bg, body) == paint {
                 end += 1;
             }
-            if bg != frame_bg {
-                row = row.child(
-                    el().absolute(start as f32 * cw, 0.)
-                        .size((end - start) as f32 * cw, ch)
-                        .fill(rgb(bg)),
-                );
+            let rect = |fill: u32| {
+                el().absolute(start as f32 * cw, 0.)
+                    .size((end - start) as f32 * cw, ch)
+                    .fill(rgb(fill))
+            };
+            match paint {
+                CellPaint::Ground => {}
+                CellPaint::Opaque(fill) => row = row.child(rect(fill)),
+                CellPaint::Translucent(fill) => translucent_bgs.push(rect(fill)),
             }
             start = end;
+        }
+        if !translucent_bgs.is_empty() {
+            row = row.child(
+                el().w_full()
+                    .h(ch)
+                    .blend_mode(rune::BlendMode::SrcAtop)
+                    .instant_changes()
+                    .motion(STILL)
+                    .children(translucent_bgs),
+            );
         }
         for &(a, b, selected) in marks.search {
             let mark = el()
@@ -1521,6 +1665,11 @@ fn row_pass(
     let mut segment: Option<Segment> = None;
     for (col, cell) in cells.iter().enumerate() {
         if cell.spacer_tail || cell.text.starts_with('\u{10eeee}') {
+            if m.ligatures
+                && let Some(done) = segment.take().and_then(|s| s.finish(m))
+            {
+                row = row.child(done);
+            }
             continue;
         }
         let style = style_at(col);
@@ -1542,17 +1691,40 @@ fn row_pass(
         }
         let fits = !wide && single.is_some_and(|c| fits_cell(c, style.bold, style.italic, m));
         if fits {
+            let ligate = m.ligatures
+                && text
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| (b' '..=b'~').contains(b))
+                && !marks.unligated_at(col);
+            if m.ligatures
+                && segment.as_ref().is_some_and(|s| {
+                    s.ligate != ligate
+                        || s.style != Some(style)
+                        || cell.breaks_ligature_after(&cells[col - 1])
+                })
+                && let Some(done) = segment.take().and_then(|s| s.finish(m))
+            {
+                row = row.child(done);
+            }
             if text == " " && segment.is_none() && !style.strike {
                 continue;
             }
             segment
-                .get_or_insert_with(|| Segment::new(col))
+                .get_or_insert_with(|| Segment::new(col, ligate, m.bold_weight))
                 .push(text, style);
         } else {
             if let Some(done) = segment.take().and_then(|s| s.finish(m)) {
                 row = row.child(done);
             }
-            row = row.child(glyph_run(text.to_owned(), style, col as f32 * cw, 0., m));
+            row = row.child(glyph_run(
+                text.to_owned(),
+                style,
+                col as f32 * cw,
+                0.,
+                wide,
+                m,
+            ));
         }
     }
     if let Some(done) = segment.and_then(|s| s.finish(m)) {
@@ -1736,6 +1908,9 @@ pub struct GridLook {
     /// The shape the pane with the keyboard draws whatever its program asked for (Force
     /// style); none draws the frame's own.
     pub cursor_force: Option<CursorShape>,
+    /// The off half of a blink: the program's cursor and the character on it are left out of
+    /// this frame. Copy mode's cursor and the input method's anchor are not.
+    pub blink_off: bool,
     /// The terminal owns the input method when this is set, even without a visible cursor.
     pub ime: Option<rune::OptionAsAlt>,
     pub colors: TermColors,
@@ -1760,6 +1935,11 @@ pub struct TermColors {
     /// Keep a background colour a program set for its pane (OSC 11) instead of substituting
     /// `background`.
     pub keep_program_background: bool,
+    /// Apply the window's background opacity to explicit cell backgrounds too (`SrcAtop`).
+    pub transparent_cell_bg: bool,
+    /// The window's background is translucent (Background opacity), so a cell that set its
+    /// own background or is inverse video is filled even in the default background's colour.
+    pub translucent_window: bool,
 }
 impl Default for TermColors {
     fn default() -> Self {
@@ -1782,6 +1962,8 @@ impl TermColors {
             search_match: palette.accent,
             search_text: palette.on_accent,
             keep_program_background: false,
+            transparent_cell_bg: false,
+            translucent_window: false,
         }
     }
 
@@ -1795,6 +1977,35 @@ impl TermColors {
     pub fn with_program_background(mut self, keep: bool) -> Self {
         self.keep_program_background = keep;
         self
+    }
+
+    /// Whether explicit cell backgrounds inherit the window's background opacity.
+    pub fn with_transparent_cell_bg(mut self, transparent: bool) -> Self {
+        self.transparent_cell_bg = transparent;
+        self
+    }
+
+    /// Whether the window's background is translucent.
+    pub fn with_translucent_window(mut self, translucent: bool) -> Self {
+        self.translucent_window = translucent;
+        self
+    }
+
+    /// How `cell`'s background is drawn on a row whose default background is `frame_bg`,
+    /// drawn as `body`. Whether it is filled follows what set it (a program's colour, inverse
+    /// video or the default), never its colour alone: under a translucent window a cell in the
+    /// default's colour that a program chose stays opaque.
+    fn paint(&self, cell: &Cell, frame_bg: u32, body: u32) -> CellPaint {
+        let fill = if cell.bg == frame_bg { body } else { cell.bg };
+        if self.transparent_cell_bg && cell.explicit_bg && !cell.style.inverse {
+            CellPaint::Translucent(fill)
+        } else if cell.bg != frame_bg
+            || self.translucent_window && (cell.explicit_bg || cell.style.inverse)
+        {
+            CellPaint::Opaque(fill)
+        } else {
+            CellPaint::Ground
+        }
     }
 
     /// What the server's default background `frame_bg` draws as: `frame_bg` when a program
@@ -1846,6 +2057,30 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
     let start = frame.display_row_start(visible);
     let colors = &look.colors;
     let body = colors.body(frame.bg, frame.bg_from_program);
+    let echo_overlay = (term.local_echo_mode != LocalEcho::Off
+        && term.local_echo.has_pending()
+        && !term.panel_blocks_input
+        && term.search.is_none()
+        && look.cursor == Some(CursorLook::Block)
+        && frame.copy.is_none()
+        && term.preedit.is_empty()
+        && term.selection.is_none())
+    .then(|| {
+        term.local_echo.overlay(
+            frame,
+            term.local_echo_mode,
+            term.echo_latency()?,
+            term.echo_now(),
+        )
+    })
+    .flatten();
+    let visible_cursor = look.cursor.and_then(|_| {
+        frame
+            .copy
+            .map(|view| view.cursor)
+            .or_else(|| echo_overlay.as_ref().map(|ov| ov.cursor))
+            .or(frame.cursor)
+    });
     // The terminal owns the selection, so only its own rows are drawn. Guessing the range
     // from the pointer between two of its frames meant a second engine with its own rule:
     // Ghostty leaves out a cell the pointer has not crossed 60% of, and the guess did not,
@@ -1855,6 +2090,10 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
     let rows = |mut grid: El, pass: RowPass| {
         for (y, cells) in frame.cells.iter().enumerate().skip(start).take(visible) {
             let selected = selected_on(y);
+            let m = &Metrics {
+                ligatures: m.ligatures && pass != RowPass::Background,
+                ..*m
+            };
             let marks = Marks {
                 selection: selected,
                 corners: selected.map_or([false; 4], |on| {
@@ -1869,9 +2108,24 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
                     .as_ref()
                     .map(|search| search.on_row(y))
                     .unwrap_or_default(),
+                cursor: visible_cursor
+                    .filter(|&(_, row)| m.ligatures && usize::from(row) == y)
+                    .map(|(col, _)| usize::from(col)),
+                // Predicted input replaces cells from here on. A ligature to its
+                // left must not extend underneath the independent echo overlay.
+                echo_from: echo_overlay
+                    .as_ref()
+                    .filter(|echo| m.ligatures && usize::from(echo.row) == y)
+                    .map(|echo| usize::from(echo.start_col)),
             };
             let mut h = DefaultHasher::new();
             frame.row_hashes[y].hash(&mut h);
+            if m.ligatures {
+                // Only the boundary affects shaping, not the destination of a whole link.
+                for pair in cells.windows(2) {
+                    pair[1].breaks_ligature_after(&pair[0]).hash(&mut h);
+                }
+            }
             (
                 &marks,
                 frame.bg,
@@ -1880,7 +2134,14 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
                 ch.to_bits(),
                 m.px.to_bits(),
                 m.style,
-                (m.bold, m.italic, m.inset.to_bits(), m.leading.to_bits()),
+                (
+                    m.bold,
+                    m.bold_weight.to_bits(),
+                    m.italic,
+                    m.ligatures,
+                    m.inset.to_bits(),
+                    m.leading.to_bits(),
+                ),
                 pass,
                 colors,
             )
@@ -1950,23 +2211,6 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
             grid = grid.child(mark);
         }
     }
-    let echo_overlay = (term.local_echo_mode != LocalEcho::Off
-        && term.local_echo.has_pending()
-        && !term.panel_blocks_input
-        && term.search.is_none()
-        && look.cursor == Some(CursorLook::Block)
-        && frame.copy.is_none()
-        && term.preedit.is_empty()
-        && term.selection.is_none())
-    .then(|| {
-        term.local_echo.overlay(
-            frame,
-            term.local_echo_mode,
-            term.echo_latency()?,
-            term.echo_now(),
-        )
-    })
-    .flatten();
     let echo_cells = echo_overlay.as_ref().map(|ov| {
         ov.cells
             .iter()
@@ -1997,7 +2241,10 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
                 body,
             },
             &Marks::default(),
-            m,
+            &Metrics {
+                ligatures: false,
+                ..*m
+            },
             RowPass::All,
             colors,
         )
@@ -2055,7 +2302,7 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
                     };
                     style.bold &= m.bold;
                     style.italic &= m.italic;
-                    grid = grid.child(glyph_run(cell.text.clone(), style, px, py, m));
+                    grid = grid.child(glyph_run(cell.text.clone(), style, px, py, view.wide, m));
                 }
             }
         }
@@ -2063,6 +2310,7 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
         && let Some(cursor_look) = look.cursor
         && (y as usize) >= start
         && (y as usize) < start + visible
+        && !look.blink_off
     {
         let (px, py) = (x as f32 * cw, (y as usize - start) as f32 * ch);
         let cell = echo_overlay
@@ -2094,7 +2342,12 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
                     .unwrap_or(body),
                 ..RunStyle::of(cell, frame.bg, body)
             };
-            grid = grid.child(glyph_run(cell.text.clone(), style, px, py, m));
+            let wide = frame
+                .cells
+                .get(y as usize)
+                .and_then(|row| row.get(x as usize + 1))
+                .is_some_and(|next| next.spacer_tail);
+            grid = grid.child(glyph_run(cell.text.clone(), style, px, py, wide, m));
         }
     }
     if let Some(option_as_alt) = look.ime {
@@ -2286,6 +2539,7 @@ mod tests {
             let look = GridLook {
                 cursor: None,
                 cursor_force: None,
+                blink_off: false,
                 ime: None,
                 colors: TermColors::default(),
             };
@@ -2350,36 +2604,7 @@ mod tests {
             xs.sort_by(f32::total_cmp);
             xs
         };
-        let assert_scanner = |rt: &Runtime<Term>, scanner: &str| {
-            let runs: Vec<_> = rt
-                .elements()
-                .into_iter()
-                .filter_map(|e| Some((e.text?, e.rect, e.text_style?.family)))
-                .collect();
-            let cells: Vec<_> = runs
-                .iter()
-                .filter_map(|(text, rect, _)| match text.as_str() {
-                    "■" => Some(('■', rect[0])),
-                    "⬝" => Some(('⬝', rect[0])),
-                    _ => None,
-                })
-                .collect();
-            let expected: Vec<_> = scanner
-                .chars()
-                .enumerate()
-                .map(|(col, glyph)| (glyph, col as f32 * CELL_PT))
-                .collect();
-            assert_eq!(
-                cells, expected,
-                "scanner glyphs start at exact cell origins; text, rect and face: {runs:?}"
-            );
-            assert!(
-                runs.iter()
-                    .any(|(text, _, family)| text == "⬝"
-                        && family.as_deref() == Some(SCANNER_FAMILY)),
-                "the scanner dot must resolve to the fixture; text, rect and face: {runs:?}"
-            );
-
+        let assert_scanner = |rt: &mut Runtime<Term>, scanner: &str| {
             let xs = glyph_x(rt, SCANNER);
             assert_eq!(
                 xs.len(),
@@ -2394,6 +2619,38 @@ mod tests {
                     "{scanner}: glyph at {x} paints away from column {col} (x={origin})"
                 );
             }
+
+            // Rune can fit fallback symbols into a shaped run. Read the clusters in the
+            // rendered frame so this checks their cell origins regardless of batching.
+            let snapshot = rt.frame_snapshot(0.).snapshot;
+            let mut cells = Vec::new();
+            for command in &snapshot.commands {
+                let rune::PaintCommand::Text(run) = command else {
+                    continue;
+                };
+                for cluster in &run.clusters {
+                    let text = &run.display[cluster.bytes.clone()];
+                    if matches!(text, "■" | "⬝") {
+                        cells.push((
+                            text,
+                            run.baseline_origin[0] + cluster.x,
+                            run.resolved_family.as_ref(),
+                        ));
+                    }
+                }
+            }
+            assert_eq!(cells.len(), scanner.chars().count(), "{cells:?}");
+            for (col, ((text, x, _), glyph)) in cells.iter().zip(scanner.chars()).enumerate() {
+                let mut utf8 = [0; 4];
+                assert_eq!(*text, glyph.encode_utf8(&mut utf8), "{cells:?}");
+                assert!((x - col as f32 * CELL_PT).abs() < 0.01, "{cells:?}");
+            }
+            assert!(
+                cells
+                    .iter()
+                    .any(|&(text, _, face)| text == "⬝" && face == SCANNER_FAMILY),
+                "the scanner dot must resolve to the fixture: {cells:?}"
+            );
         };
 
         set_scanner(&mut rt, "        ");
@@ -2420,13 +2677,13 @@ mod tests {
             baseline,
             "after fallback, same VT frame"
         );
-        assert_scanner(&rt, first);
+        assert_scanner(&mut rt, first);
         for scanner in ["■■⬝⬝⬝⬝⬝⬝", "■■■■■■⬝⬝", "⬝⬝■■■■■■", "⬝⬝⬝⬝⬝⬝⬝■"]
         {
             set_scanner(&mut rt, scanner);
             rt.frame(1. / 60.);
             assert_eq!(glyph_x(&rt, LABEL), baseline, "scanner frame {scanner}");
-            assert_scanner(&rt, scanner);
+            assert_scanner(&mut rt, scanner);
         }
     }
 
@@ -2653,6 +2910,7 @@ mod tests {
         let look = GridLook {
             cursor: None,
             cursor_force: None,
+            blink_off: false,
             ime: None,
             colors: TermColors::default(),
         };
@@ -2918,6 +3176,7 @@ mod tests {
             let look = GridLook {
                 cursor: None,
                 cursor_force: None,
+                blink_off: false,
                 ime: None,
                 colors: TermColors::default(),
             };
@@ -3072,6 +3331,7 @@ mod tests {
             let look = GridLook {
                 cursor: None,
                 cursor_force: None,
+                blink_off: false,
                 ime: None,
                 colors: TermColors::default(),
             };
@@ -3168,6 +3428,108 @@ mod tests {
                         panel_text.len() >= 5 && panel_text.iter().all(|&f| f == premul(PANEL_FG)),
                         "{case}: panel text {panel_text:?}"
                     );
+                }
+            }
+        }
+    }
+
+    /// A blink is the cursor there or not there. On the frame a phase changes, and the one
+    /// after, a block cursor and the character on it are whole or absent: never a faded
+    /// cursor, and never the character in a colour between its own and the cursor's text
+    /// (the #242 class), with or without reduced motion and whatever holds the grid.
+    #[test]
+    fn a_blink_lands_in_one_frame_without_a_fade_or_a_borrowed_colour() {
+        use rex_rune::connection::{Connection, TerminalSender};
+        const TEXT: u32 = 0xf0c060;
+        const CURSOR: u32 = 0x40d0a0;
+        struct State {
+            term: Term,
+            off: bool,
+            bare: bool,
+        }
+        let view = |s: &State, _: &mut Cx<State>| {
+            let look = GridLook {
+                cursor: Some(CursorLook::Block),
+                cursor_force: None,
+                blink_off: s.off,
+                ime: None,
+                colors: TermColors::default(),
+            };
+            let holder = el().w_full().h_full();
+            let holder = if s.bare {
+                holder
+            } else {
+                holder.instant_changes().motion(crate::app::theme::STILL)
+            };
+            holder.child(grid("g", &s.term, &clipped_metrics(), look))
+        };
+        let premul = |c: u32| rgb(c).premul_srgb(1.);
+        for bare in [false, true] {
+            for reduced in [false, true] {
+                let mut terminal = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+                    cols: 20,
+                    rows: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+                // Coloured text with the cursor on its third letter, in its own colour.
+                terminal.vt_write(b"\x1b]12;#40d0a0\x07\x1b[38;2;240;192;96mabcde\x1b[1;3H");
+                let frame = rex_rune::terminal::Renderer::new()
+                    .unwrap()
+                    .frame(&terminal)
+                    .unwrap();
+                assert_eq!((frame.cursor, frame.cursor_color), (Some((2, 0)), CURSOR));
+                let body = TermColors::default().body(frame.bg, frame.bg_from_program);
+                let mut term = Term::new(Connection {
+                    model: Default::default(),
+                    commands: TerminalSender::new(flume::unbounded().0, "s".into(), "b".into()),
+                    wake: flume::unbounded().1,
+                });
+                term.frame = Some(Arc::new(frame));
+                term.rect = [0., 0., 200., clipped_metrics().cell.1];
+                let mut rt = crate::app::fonts::test_runtime(
+                    State {
+                        term,
+                        off: false,
+                        bare,
+                    },
+                    view,
+                    (200., 20.),
+                    Env::default(),
+                );
+                rt.set_system_reduced_motion(reduced);
+                rt.frame(1. / 60.);
+                rt.frame(1.);
+                for off in [true, false, true, false] {
+                    rt.update(|s, _| s.off = off);
+                    for dt in [0., 1. / 60.] {
+                        rt.frame(dt);
+                        let case = format!("bare {bare}, reduced {reduced}, off {off}, dt {dt}");
+                        let fills = |glyphs: bool| -> Vec<[f32; 4]> {
+                            rt.instances
+                                .iter()
+                                .filter(|q| rune::compose::is_glyph(q) == glyphs)
+                                .map(|q| q.fill)
+                                .collect()
+                        };
+                        let shapes = fills(false);
+                        assert!(
+                            shapes.iter().all(|&f| f == premul(CURSOR)),
+                            "{case}: nothing drawn but a whole cursor: {shapes:?}"
+                        );
+                        assert_eq!(shapes.len(), usize::from(!off), "{case}");
+                        let inks = fills(true);
+                        assert!(
+                            inks.iter()
+                                .all(|&f| f == premul(TEXT) || (!off && f == premul(body))),
+                            "{case}: text in its colour, or the cursor's text: {inks:?}"
+                        );
+                        assert_eq!(
+                            inks.iter().filter(|&&f| f == premul(body)).count(),
+                            usize::from(!off),
+                            "{case}: the character on the cursor"
+                        );
+                    }
                 }
             }
         }
@@ -3277,6 +3639,7 @@ mod tests {
             let look = GridLook {
                 cursor: Some(CursorLook::Block),
                 cursor_force: None,
+                blink_off: false,
                 ime: None,
                 colors: s.colors,
             };
@@ -3378,6 +3741,7 @@ mod tests {
             let look = GridLook {
                 cursor: s.cursor,
                 cursor_force: None,
+                blink_off: false,
                 ime: s.ime.then_some(rune::OptionAsAlt::None),
                 colors: TermColors::default(),
             };

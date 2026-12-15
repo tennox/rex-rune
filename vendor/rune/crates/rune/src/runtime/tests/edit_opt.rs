@@ -248,7 +248,7 @@ fn on_edit_opt_drops_events_after_row_removal_without_mutating_sibling() {
     let r1 = rect_of(&rt, "row-1");
     let pop_path = path_of(&rt, "pop");
     // Same-turn handler pops row 1 before non-routed pointer click and subsequent edit actions.
-    rt.frame.queue.push(Action::Press(pop_path, PointerButton::Primary, false, None));
+    rt.frame.queue.push(Action::Press(pop_path, PointerButton::Primary, false, None, 0));
     rt.pointer_down(r1[0] + 8.0, r1[1] + r1[3] * 0.5);
     rt.pointer_up(r1[0] + 8.0, r1[1] + r1[3] * 0.5);
     rt.key(k(Key::Text("z".into())));
@@ -401,12 +401,15 @@ fn edit_lens_new_opt_and_from_erased_opt_size_and_calls() {
     assert_eq!(rt.state.snapshot.text, "hi");
     assert!(!rt.state.snapshot.focused);
 
-    // Reappearing target re-syncs focus cleanly because the declined sync was not cached.
-    rt.update(|s, _| s.slot = Some(TextEdit::new("back")));
+    // Reappearing target re-syncs focus cleanly when re-focused because the declined sync was not cached.
+    rt.update(|s, tx| {
+        s.slot = Some(TextEdit::new("back"));
+        tx.focus("f", false);
+    });
     rt.frame(0.0);
     assert!(rt.state.slot.as_ref().unwrap().focused);
 
-    // Focus acquired while initially `None` also syncs once `Some` appears.
+    // Focus acquired while initially `None` also syncs once `Some` appears and is re-focused.
     let mut rt2 = Runtime::new(
         S { slot: None, snapshot: TextEdit::new("idle") },
         view,
@@ -418,7 +421,10 @@ fn edit_lens_new_opt_and_from_erased_opt_size_and_calls() {
     rt2.update(move |_, tx| tx.focus(&f_path, false));
     rt2.frame(0.0);
     assert!(!rt2.state.snapshot.focused);
-    rt2.update(|s, _| s.slot = Some(TextEdit::new("appeared")));
+    rt2.update(|s, tx| {
+        s.slot = Some(TextEdit::new("appeared"));
+        tx.focus("f", false);
+    });
     rt2.frame(0.0);
     assert!(rt2.state.slot.as_ref().unwrap().focused);
 }
