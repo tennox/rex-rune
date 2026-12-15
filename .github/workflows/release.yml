@@ -481,7 +481,7 @@ jobs:
 
   # After the signed release is published, in the `cachix` environment and never beside the
   # `release` environment's signing keys. cachix-action only adds the substituter (skipPush,
-  # no daemon, no token) with the Cachix CLI from flake.lock's nixpkgs, so master's store
+  # no daemon, no token) with the Cachix CLI from flake.lock's nixpkgs, so main's store
   # path substitutes in seconds when it is cached. One explicit step pushes ./result and
   # moves the rolling release-<system> pin, unless a newer release is already published.
   nix-cachix:

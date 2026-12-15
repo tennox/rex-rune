@@ -2,7 +2,7 @@ name: Cachix publish and pin
 
 # Manual backfill or recovery of the rex-rune Cachix cache: pushes ./result for both Linux
 # architectures and, for a published vX.Y.Z release, moves the rolling release-<system> pin.
-# The `cachix` environment admits only master and v* refs, and the Cachix CLI always comes
+# The `cachix` environment admits only main and v* refs, and the Cachix CLI always comes
 # from the workflow ref's flake.lock even when a release tag is built. No `release` secrets.
 on:
   workflow_dispatch:
@@ -47,8 +47,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [[ "$GITHUB_REF" != refs/heads/master && "$GITHUB_REF" != refs/tags/v* ]]; then
-            echo "Run this workflow from master or a v* tag, not $GITHUB_REF" >&2
+          if [[ "$GITHUB_REF" != refs/heads/main && "$GITHUB_REF" != refs/tags/v* ]]; then
+            echo "Run this workflow from main or a v* tag, not $GITHUB_REF" >&2
             exit 1
           fi
           if [ -z "$INPUT_TAG" ]; then
