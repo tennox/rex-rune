@@ -8,6 +8,7 @@ rex-rune --session work
 rex-rune --endpoint https://my-host.example.ts.net --session work
 rex-rune --endpoint ssh://me@my-host.example.ts.net --session work
 rex-rune --session work --font 'JetBrainsMono Nerd Font' --font-size 15
+rex-rune 'rex://session?host=ssh://me%40my-host.example.ts.net&session=session:01234567-89ab-cdef-0123-456789abcde1&tab=window:3'
 ```
 
 | Option | Meaning |
@@ -16,10 +17,11 @@ rex-rune --session work --font 'JetBrainsMono Nerd Font' --font-size 15
 | `--session <LABEL\|ID>` | Select a session by exact label or ID. Missing or ambiguous names never pick an arbitrary session. |
 | `--new <LABEL>` | Explicitly create a persistent session (conflicts with `--session`). Ordinary attachment never creates or destroys sessions. |
 | `--block <ID>` | Initially focus this terminal block. |
-| `-e, --exec <COMMAND> [ARGS]…` | Create a session on the active host whose terminal runs `COMMAND` with `ARGS` instead of an interactive shell, in the login environment of the host's shell. `-eCOMMAND`, `-e=COMMAND` and `--exec=COMMAND` work too. It must come last: every argument after it, `--` and words starting with `-` included, belongs to the command, so `--exec` cannot be combined with Rune's own flags (after `--`). The arguments must be valid UTF-8. Without `--hold`, Rex closes the terminal and its tab when the command exits, except a command that fails within about 250 ms, which Rex keeps open so its error can be read; the session stays on the server, empty, and the Rex Rune window stays open. Checked against Rex 1.0.2-snapshot.3043 (API 37) and an older snapshot that negotiates API 21. |
+| `-e, --exec <COMMAND> [ARGS]…` | Create a session on the active host whose terminal runs `COMMAND` with `ARGS` instead of an interactive shell, in the login environment of the host's shell. `-eCOMMAND`, `-e=COMMAND` and `--exec=COMMAND` work too. It must come last: every argument after it, `--` and words starting with `-` included, belongs to the command, so `--exec` cannot be combined with Rune's own flags (after `--`). The arguments must be valid UTF-8. Without `--hold` or `--keep-session`, Rex closes the terminal and its tab when the command exits, except a command that fails within about 250 ms, which Rex keeps open so its error can be read and keeps that window and session open. Closing the running tab or pane by hand before the command exits also leaves the disposable session empty. Rex Rune then closes that session automatically once its launched block is gone and the session has no blocks or windows left, through the normal close path; it closes only that empty, windowless session, so nothing is lost, and asks for no undo hold. A session made with `--new` is persistent, and a session with another tab, block or detached block is left open. The Rex Rune window stays open. Rex's own `--exec` and `--hold` terminal exit behavior was checked against Rex 1.0.2-snapshot.3043 (API 37) and an older snapshot that negotiates API 21; Rex Rune's auto-close path is covered by mock-server and headless UI tests. |
 | `--dir <DIR>` | Create a session whose terminal starts in `DIR`. `DIR` names a folder on the server's machine; a relative `DIR` is taken from the folder Rex Rune was started in, and Rex starts in the home folder when `DIR` does not exist there. |
 | `--title <TITLE>` | Create a session labelled `TITLE`, with `TITLE` as its first tab's name. With `--new`, `--new` names the session and `--title` the tab. Control characters become spaces and a title longer than 128 characters is cut short. Without `--title` the tab is named Shell, so it shows its program's terminal title. |
 | `--hold` | With `--exec`, keep the terminal open after the command exits. Without `--exec` it does nothing, since a shell stays open anyway. |
+| `--keep-session` | With `--exec`, keep the session after the command exits instead of closing it automatically when it has no blocks or windows left. Without `--exec` it does nothing. |
 | `--app-id <APP>` | The app id (Wayland) or window class (X11) the window carries, instead of `dev.shuv.rex-rune`. One that is empty, has control characters or is longer than 255 bytes is ignored with a warning on stderr. macOS and Windows ignore it. |
 | `--font <FAMILY>` | Override the saved terminal family for this launch. Fonts are resolved through the system's font list (fontconfig on Linux, Core Text on macOS, DirectWrite on Windows); an unavailable primary family uses the platform's monospaced font (SF Mono, else Menlo, on macOS; Cascadia Mono, else Consolas, on Windows) or else bundled IBM Plex Mono, and reports it on stderr. |
 | `--font-fallback <FAMILY>` | Override the saved fallback list for this launch. Repeat for an ordered list. System script/symbol fallbacks remain available. |
@@ -28,6 +30,7 @@ rex-rune --session work --font 'JetBrainsMono Nerd Font' --font-size 15
 | `--config <PATH>` | Use a separate workspace preferences file. |
 | `--window-size <WxH>` | Override the saved startup size (default: the last non-maximized size, else `1440x900`); tiling compositors may override it. |
 | `--check-update` | Verify the latest signed release manifest, print channel-specific upgrade guidance, and exit without starting the UI. |
+| `URL` | Open a `rex://session` link: a session, or one of its tabs, on a saved host (see [Session links](session-links.md)). On Linux a Rex Rune window already open for the same settings file on the same display takes it; otherwise a new window opens. Conflicts with `--endpoint`, `--session`, `--block`, `--new`, `--exec`, `--dir`, `--title`, `--hold`, `--keep-session` and `--check-update`. A link Rex Rune cannot read exits with status 2 and says why, without repeating the link. |
 
 On first run, the default host uses a nonblank `REX_SERVER` if set, otherwise
 `unix://$XDG_RUNTIME_DIR/rex/server.sock` (or `unix:///run/user/<uid>/rex/server.sock`
@@ -36,13 +39,19 @@ when `XDG_RUNTIME_DIR` is unset). On macOS the socket is at
 `REX_SERVER` or pass a network endpoint; the local placeholder reports that Unix
 sockets are unavailable and can be removed once another host is saved.
 
-`--exec`, `--dir`, `--title` and `--hold` conflict with `--session` and `--block`.
+`--exec`, `--dir`, `--title`, `--hold` and `--keep-session` conflict with `--session` and `--block`.
 Any of `--new`, `--exec`, `--dir` or `--title` creates exactly one session on
 first connect, never again on a reconnect or a restart after an update, and
 opens it instead of the saved session or multi-server workspace. A session made
 by `--exec`, `--dir` or `--title` without `--new` is not remembered as the
 host's session, so the next plain launch, and other windows, keep reopening the
-one they would have.
+one they would have. A session made by `--exec` without `--hold`,
+`--keep-session` or `--new` is disposable: when its launched command exits and
+the session has zero blocks and zero windows, Rex Rune closes that session once
+through the normal close path; it closes only that empty, windowless session,
+so nothing is lost, and it asks for no undo hold. It never closes a session on
+a reconnect, and any remaining tab, block or detached block keeps it open. No
+other session is auto-closed.
 
 Without an endpoint override, a plain launch also restores the active host's
 saved session. If there is no saved session, it selects the first listed session.
@@ -55,10 +64,10 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
 (default `~/.config/rex-rune/workspace.json`; on macOS
 `~/Library/Application Support/rex-rune/workspace.json`). The file holds:
 
-- saved hosts (label, endpoint, collapsed state, optional default shell), the last
-  host and session per host, whether the sidebar is open and its width, and the
-  last non-maximized window size in points (`window_size`, saved after resizing
-  settles for one second);
+- saved hosts (label, endpoint, optional default shell and their other choices).
+  `pause_retries` is `true` on an `ssh://` host that connects only when you press
+  Retry, for hardware keys that need a touch, and is omitted otherwise; see
+  [Pause automatic retries](hosts.md#pause-automatic-retries);
 - tab position (`vertical_tabs` and `tabs_by_state`), pane density (`pane_density`: `"compact"` or
   `"comfortable"`, the default), pane headers (`pane_header`: `"auto"`, the
   default, `"always"`, `"on_hover"` or `"hidden"`; an unknown value is Auto),
@@ -80,10 +89,12 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   Ghostty theme's file name), whether you have picked a
   terminal theme yourself (`terminal_theme_chosen`) and whether this client has
   ever declared one (`terminal_theme_declared`);
-- interface zoom (`ui_scale`), the background opacity
-  (`interface.background_opacity`, 0.0 to 1.0, omitted at the default 1.0, and
-  `interface.background_opacity_cells`, written as `true` only when on; see
-  below), the corner notices appear in (`notice_position`),
+- interface zoom (`ui_scale`), the animation style (`interface.animation`:
+  `"snappy"`, `"natural"` or `"off"`, omitted at the default `"snappy"`), the
+  background opacity (`interface.background_opacity`, 0.0 to 1.0, omitted at the
+  default 1.0, and `interface.background_opacity_cells`, written as `true` only
+  when on; see below), background blur (`interface.background_blur`, a whole
+  percentage from 0 to 200, omitted at the default 0; see below), the corner notices appear in (`notice_position`),
   and the prompt cool-down (`prompt_cancel_cooldown`, on by default and omitted
   when on). Set it to `false` or turn off **Prompt cool-down** in Settings →
   Interface → Prompts to skip the 10-second per-host wait after cancelling a
@@ -98,6 +109,36 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   install.sh installs (`updates.install_automatically`, default `false`), the
   optional SSH agent socket (`ssh.agent`, omitted when System default), and
   whether agents may name sessions (`agent_session_naming`).
+
+### Window state
+
+What a launch puts back on screen is kept apart from the preferences, in
+`$XDG_STATE_HOME/rex-rune/state.json` (default
+`~/.local/state/rex-rune/state.json`; on macOS
+`~/Library/Application Support/rex-rune/state.json`; on Windows
+`%LOCALAPPDATA%\rex-rune\state.json`):
+
+- the last host (`last_host`) and the last session on each host (`sessions`);
+- the hosts folded in the sidebar (`collapsed_hosts`), whether the sidebar is
+  open (`sidebar_open`) and its width (`sidebar_width`);
+- the last non-maximized window size in points (`window_size`, saved after
+  resizing settles for one second);
+- the open multi-server workspace (`last_workspace`).
+
+So `workspace.json` can be kept under version control: switching sessions or
+hosts, folding a host, moving the sidebar and resizing the window leave it alone,
+and it changes only when a preference or a saved list (hosts, pinned or muted
+tabs, workspaces, recent paths) does. Deleting `state.json` only forgets where
+you were.
+
+With `--config <path>` the window state goes beside that file: `state.json` for a
+file named `workspace.json`, otherwise `<name>.state.json` (`work.state.json` for
+`work.json`). Leave it and the `.lock` files out of version control.
+
+Versions before this one kept these values in `workspace.json`. They are read from
+there until `state.json` exists, and the next time a preference is saved they are
+written to `state.json` and then removed from `workspace.json`, once. An older
+version started after that opens as on a first launch, with every preference kept.
 
 Update check state and dismissed versions are stored in
 `$XDG_STATE_HOME/rex-rune/update.json` (on macOS,
@@ -115,11 +156,12 @@ these pages:
   beside an available Tailscale HTTPS address; [scope and
   evidence](parity-2026-11/M3.3-server-settings.md).
 - **Interface**: chrome theme, zoom, rounded window corners, background
-  opacity, toolbar visibility, pane density, pane headers, active-pane outline, header fading, sidebar, tab position, tab icon
+  opacity, background blur, app icon, toolbar visibility, pane density, pane headers, active-pane outline, header fading, animation style, sidebar, tab position, tab icon
   count, tab fill, close confirmation, download folder and notice corner.
 - **Terminal**: font picker, style, size, Advanced font settings and ordered
   fallbacks, pane padding, theme, cursor, selection, sequence hints, each host's
-  default shell and generated titles.
+  default shell, new tab working directory, generated titles and clipboard read
+  permissions.
 - **Shortcuts**, **Integrations** (Rex's skill and hooks for coding agents on this
   machine), **Notifications** (activity in tabs, desktop notifications, optional
   sounds and which program changes notify), **Remote Hosts** (saved hosts,
@@ -136,6 +178,18 @@ header's right-click menu, from Edit host… in Commands, or from an offline
 session's menu. Removing a host only stops this client connecting to it; its
 sessions keep running on the server. A changed endpoint connects to that server as
 a new host. How hosts are added is described in [Hosts and connections](hosts.md).
+
+To change the order of hosts, drag a host's header in the sidebar (in By state,
+its row under **Machines**), or choose **Move up** or **Move down** in its
+right-click menu. **Move host … up** and **Move host … down** in Commands move the
+host on screen. Escape cancels a drag. Offline and shared hosts move like any
+other. The order is that of `hosts` in `workspace.json`: it is saved on this
+computer, never sent to a server or to Rex's shared host list, and reading that
+list keeps it. Everything that lists hosts or steps through their sessions follows
+it. While the sidebar's filter hides some hosts, a move passes only the hosts you
+can see it pass, and the hidden ones keep their order among the rest. Other Rex
+Rune windows that are already open keep showing their own order until they restart,
+without undoing the saved one.
 
 **About** shows the app icon, version, installation method, build commit and date,
 and the selectable settings file path. For a connected host it also shows the
@@ -231,6 +285,42 @@ nothing asks it to hold the close. A close that skipped its question under **If
 a program is running** is held for 10 minutes whatever this limit, because Undo
 close is what makes skipping the question safe.
 
+**App icon** in Settings → Interface offers Bright, Twilight, Vibe, Shell
+and Spookie. Shell is the default. The choice changes the artwork in About,
+first launch and empty panes immediately. New windows request the same artwork.
+Rex Rune saves the name in lowercase under `interface.app_icon` and omits
+that field when you choose Shell.
+
+On Linux, choosing an icon also updates the standard per-user Rex Rune
+launcher and saves the chosen SVG in the user's scalable `hicolor` icons.
+It changes only the launcher's main `Icon` entry. Unmarked per-user
+launchers are updated in place, while per-user symlinks, custom icon names
+and launches with `--app-id`, `--config` or `REX_CONFIG_DIR` are left alone.
+On a package install whose launcher lives in `$XDG_DATA_DIRS`, a saved
+non-default icon creates a marked per-user override from the system
+launcher, refreshed when you change icons and at startup so package updates
+stay visible (on Nix, after `nix profile upgrade`, the override refreshes on
+the next launch). Choosing Shell removes that marked override, so Shell
+shows the package's own icon. KDE Plasma is notified to reload its icon
+theme through `org.kde.KIconLoader.iconChanged(0)`. Some desktops cache
+icons or use the launcher for the taskbar and window switcher. If an update
+replaces a per-user launcher, select the same icon again to reapply it.
+
+**Animation style** in **Settings → Interface → Animation** controls pane zoom,
+restore, sidebar movement, popovers, highlights and the floating toolbar.
+**Snappy** responds quickly. **Natural** eases in more gradually. **Off** stops
+movement and keeps brief fades.
+The desktop's reduced-motion preference takes priority. The pane moves with
+its text, border and controls while the terminal takes its final size once, and
+terminal output appears as soon as it arrives. When you switch tabs within a
+session, the highlight moves between tabs in the toolbar or sidebar, including
+pinned toolbar tabs. Settings and new controls fade in place. Cursor blinking
+has its own setting under **Terminal**.
+
+Settings stores this choice locally as `interface.animation` (`"snappy"`,
+`"natural"` or `"off"`). The default, **Snappy**, is omitted when saving and
+used for missing or unknown values.
+
 **Toolbar visibility** in Interface settings (`interface.toolbar`) offers **Always
 show** (`"always"`, the default and fallback for unknown values), **Show on
 hover** (`"on_hover"`) and **Hidden** (`"hidden"`). The latter two give the
@@ -283,6 +373,70 @@ compositing manager, or with a driver that offers no transparent surface, the
 background is drawn opaque and the saved value is kept. Nothing about it is
 sent to the server, and the terminal theme this client declares is unchanged.
 `--background-opacity` overrides the saved value for one launch.
+
+On Linux, **Background blur** (after **Background opacity for coloured cells**,
+shown while Background opacity is below 100%) asks the desktop to blur what is
+behind the window, so text in a window underneath does not show through sharply.
+Wayland's blur protocols (`ext-background-effect-v1` and KDE's `org_kde_kwin_blur`)
+carry the window's shape and nothing else, so on Linux the setting is a switch and
+the desktop sets the strength. Turning it on saves
+`interface.background_blur: 100`; turning it off removes the key. The value is a
+percentage from 0 to 200, the range of the official Rex client for macOS, and any
+value above 0 reads as on; a hand-edited 150 is kept until you use the switch.
+Where the desktop offers no blur the switch is dimmed with the reason, the saved
+value is kept and the background stays see-through. While the setting is off Rex
+asks for nothing, so a desktop that blurs translucent windows by its own rules
+keeps doing so. Blur follows the window's rounded corners. Nothing about it is
+sent to the server. `RUNE_SYSTEM_MATERIAL=off` in the environment also stops the
+request.
+
+| Desktop | What happens |
+| --- | --- |
+| KDE Plasma (Wayland) | Blurs on request. Strength and noise are KDE's: System Settings → Desktop Effects → Blur. If that effect is off, the switch is dimmed. Checked on KWin 6.8.4. |
+| Hyprland 0.56 and later | Blurs on request with `decoration.blur` from your Hyprland config. Hyprland also blurs translucent windows that ask for nothing, so with the setting off Rex is still blurred unless a rule says otherwise: `hl.window_rule({ match = { class = "^dev\\.shuv\\.rex-rune$" }, no_blur = true })`. That rule also stops the blur Rex asks for. With `decoration.blur.enabled` off nothing is blurred, though the switch stays available. Hyprland marks every window tiled, so Rex's window is square there. Checked on Hyprland 0.57.2. |
+| niri 26.04 and later | Blurs on request, with the strength from the `blur` section of your niri config. A window rule with `blur true` blurs Rex even with the setting off, and by default only the wallpaper is blurred. See the three niri notes below for that and for a solid colour behind the focused window. Checked on niri 26.04. |
+| labwc, sway, X11 | No blur protocol: the switch is dimmed. Checked on labwc 0.20.3. |
+| GNOME 51 and later, COSMIC 1.11 and later | Offer the protocol, so the switch should work. Not checked yet. |
+
+**On niri, a solid colour shows through the focused window.** Niri draws its
+focus ring and border as a filled rectangle behind any window that draws its own
+frame, as Rex does, even with `prefer-no-csd` on. A translucent Rex window then
+shows that rectangle. This rule draws them only around the window:
+
+```kdl
+window-rule {
+    match app-id=r#"^dev\.shuv\.rex-rune$"#
+    draw-border-with-background false
+}
+```
+
+**On niri, the window stays blurred with Background blur off.** A window rule
+with `background-effect { blur true; }` that matches Rex blurs it whether or not
+Rex asks. Exclude Rex from that rule so the switch decides. `blur false` is not
+the same: it also stops the blur Rex asks for.
+
+For example, if an existing rule blurs every window:
+
+```kdl
+window-rule {
+    exclude app-id=r#"^dev\.shuv\.rex-rune$"#
+    background-effect {
+        blur true
+    }
+}
+```
+
+**On niri, the blur shows only the wallpaper, not the windows underneath.**
+That is niri's default, called xray. Turn it off for Rex with a rule of its own:
+
+```kdl
+window-rule {
+    match app-id=r#"^dev\.shuv\.rex-rune$"#
+    background-effect {
+        xray false
+    }
+}
+```
 
 **Window buttons** on Linux follow the desktop's button layout; there is no setting
 in Rex. The toolbar ends in Close alone by default. Where the desktop's Settings
@@ -357,9 +511,12 @@ limits](parity-2026-11/M2.7-pane-fade-focus.md).
 
 A pane header shows its program icon, name and activity. Click **Zoomed** to
 restore the other panes. The focused pane shows Split right, Split down,
-Zoom or Restore, and Close. Hover another header to show its buttons without
-moving the name or terminal. Below 200 pt the header keeps Zoom and Close.
-Split actions remain in the pane menu. Zoom is dimmed when there is only one
+Float pane, Zoom or Restore, and Close. On a floating pane, the same button
+returns the pane to tiles. Float is dimmed on the last tiled pane so other
+panes can return beside it. Hover another header to show its buttons without
+moving the name or terminal. Below 224 pt the header omits the floating
+action. Below 200 pt it keeps Zoom and Close. The pane menu still offers
+split and floating actions. Zoom is dimmed when there is only one
 pane, as is Close in a dedicated header on the last pane of a session.
 The pane menu and Commands still offer Close. The usual **Ask before closing**
 preference applies.
@@ -395,18 +552,21 @@ and buttons instead, so the glyph never pushes Close out of its pane or Retry ov
 the buttons. Header rows are 26 pt on workspace tiles and 28 pt on single-server
 and floating panes. Showing or hiding the icon leaves the grid unchanged. See [checks and captures](parity-2026-11/pane-header-icon.md).
 
-In Interface settings, **Tab position → Sidebar** lists each session's tabs under
+In Interface → Sidebar and tabs, **Tab position → Sidebar** lists each session's tabs under
 it in the sidebar, with their program icon, label and activity word, and takes the
-tab strip out of the toolbar while the sidebar is open; closing the sidebar brings
-the strip back without changing the setting. Choosing Sidebar opens the sidebar.
-Clicking a tab selects its session and window, and Commands and the keyboard
+tab strip out of the toolbar while the sidebar is open unless **Keep tabs in toolbar**
+(`interface.keep_tabs_in_toolbar`, off by default and omitted when `false`) is turned on;
+closing the sidebar always brings the strip back without changing the setting. Choosing
+Sidebar opens the sidebar. Clicking a tab selects its session and window, and Commands and the keyboard
 shortcuts then act on it as usual. To list the tabs of sessions this client hasn't
 attached, it reads their layouts with read-only `session.view` requests, one at a
 time, for expanded hosts while the sidebar shows tabs; it never attaches them or
 opens their terminals, and a failed read is retried after 1, 5 and then every 30
 seconds. **Top** keeps tabs in the toolbar.
 
-**Tab position → By state** opens the sidebar and groups tabs across connected
+**Tab position → By state** opens the sidebar in **All Tabs** by default
+(`interface.sidebar_activity: false`) and remembers your last eye choice across
+launches (`interface.sidebar_activity`). It groups tabs across connected
 machines. Each tab appears once, even with several panes. Look under **Needs you**
 for questions, errors or a bell you missed. **Idle**, **Running**, **Paused** and
 **Done** follow. The newest known state comes first in each group. Running shows
@@ -414,9 +574,11 @@ three rows plus the current tab if it falls outside those three. **Show all** la
 for this window. A brief gap between jobs keeps a tab in Running for two seconds.
 Muting a tab or switching off Activity in tabs puts it in Idle without its report.
 
+Click the eye button beside **+** (`Show Activity` / `Show All Tabs`, or `client.sidebar.activity.toggle` / **Show activity in sidebar** in Commands) to switch **By state** between **All Tabs** and **Activity** (`interface.sidebar_activity`, omitted when `false`). **Activity** reuses cached tab and status data with no extra polling, showing one row per reporting pane grouped by **Priority** (`Needs you`, `Error`, `Done`, `Working`, `Idle`; default) or **Session** (`interface.activity_grouping`, omitted when `priority`). Both **All Tabs** and **Activity** end their filter menu with **Show Idle Tabs** (`interface.hide_idle_tabs` and `interface.hide_idle_activity`, each remembered independently and omitted when `false`). Press Space in the filter menu to toggle **Show Idle Tabs** without closing the menu. Clicking an **Activity** row selects its tab and, when the target split is not already focused, sends one `session.focus_block` request followed by one confirming view read (`session.attach` when already attached, or read-only `session.view`), pausing keyboard input and paste until the server confirms focus on the split.
+
 The host filter applies to the list and to **Machines** below it. The current
-machine always stays visible. **Find a terminal** searches all connected machines,
-including hidden ones. It matches a tab's name, machine or displayed message,
+machine always stays visible. **Find a terminal** searches all connected machines
+and all tabs, including idle tabs hidden by **Show Idle Tabs** and quiet shells omitted from **Activity**. It matches a tab's name, machine or displayed message,
 never the terminal's contents. The list fills in as the usual activity sweep
 reads layouts. A tab without a chosen name or cached title keeps its session
 name and tab number. When available, the focused pane's chosen label or the
@@ -424,10 +586,16 @@ app reporting the visible activity comes first, as in **DB checks · Atlas tab 4
 Finding these names takes no extra requests.
 
 Closing the sidebar brings back the toolbar tabs and session search. Commands
-offers **List tabs by state** and **List tabs by session** to switch between the
-two sidebar layouts. By state saves `vertical_tabs: true` and `tabs_by_state: true`,
+offers **List tabs by state**, **List tabs by session** and **Show activity in sidebar** / **Show all tabs in sidebar**. By state saves `vertical_tabs: true` and `tabs_by_state: true`,
 so older clients show Sidebar. The second key is absent for Top and Sidebar.
 See [behavior and checks](parity-2026-11/terminals-by-state.md).
+
+**Wrap tab navigation** in Settings → Interface → Sidebar and tabs is off by
+default (`interface.wrap_tab_navigation`, omitted from `workspace.json` when off).
+When on, Next tab (`client.tab.next`) goes from the last tab to the first, and
+Previous tab (`client.tab.previous`) goes from the first tab to the last. Both
+stay within the current session and do nothing when it has fewer than two tabs.
+Next tab across sessions (`client.tab.next_global`) is unchanged.
 
 **Number tabs** in Interface → Sidebar and tabs is off by default
 (`interface.tab_numbers`; the key is written only while it is `true`). When on,
@@ -447,10 +615,13 @@ while the count is above zero. **Use colour for tab icons** chooses Always, Acti
 pane (only its first representative glyph in the tab on screen), Active tab, or
 Never. The local `interface.tab_icon_color` defaults to `"never"`, including
 absent and unknown values; other stored values are `"always"`, `"active_pane"` and
-`"active_tab"`. Only existing glyphs are tinted; labels, status and terminal
-output stay unchanged. Always tints every header's glyph; Active pane and Active
-tab tint it only while its pane has the keyboard. The inert active/inactive
-preview uses the same renderer. Shell-theme styling is not built yet. See [count
+`"active_tab"`. Only existing glyphs are tinted by default; labels, status and terminal
+output stay unchanged. **Full-colour tab icons** (`interface.tab_icon_tiles`,
+off by default and omitted when `false`) swaps coloured icons from tinted
+monochrome glyphs to each program's full-colour tile (matching session tiles in
+the sidebar and switcher) whenever **Use colour for tab icons** applies. Always
+colours every header's icon; Active pane and Active tab colour it only while its
+pane has the keyboard. The inert active/inactive preview uses the same renderer. Shell-theme styling is not built yet. See [count
 checks](parity-2026-11/M2.8-tab-icons.md) and [colour checks and
 limits](parity-2026-11/M2.8-tab-icon-colours.md).
 
@@ -574,9 +745,30 @@ moves and when its row changes. A program that asks for a steady cursor
 mode's cursor and hidden cursors never blink, and nothing blinks in an unfocused
 or covered window or while the system asks for reduced motion. Rex saves `terminal.cursor_blink`
 (`slow`, `normal`, `fast` or `custom`) only when it is not Off, and
-`terminal.cursor_blink_ms` only when it is not 1200. **Copy on selection** and **Primary
-selection** work as described in [Terminal, search, selection and
-clipboard](terminal.md#selection-and-local-history); both default off. Selection
+`terminal.cursor_blink_ms` only when it is not 1200. **Scroll speed** (Settings → Terminal → Scrolling,
+`terminal.scroll_multiplier`, default 1 and omitted at the default) scales terminal
+mouse-wheel and touchpad scrolling from 0.25× to 5×. On every platform a notched
+mouse wheel moves 3 lines per notch at 1×, independent of font size and OS wheel-line
+settings; precise touchpad deltas keep scaling with the cell height and interface
+zoom and follow the multiplier. Local history, copy mode, alternate-screen arrow
+scrolling and mouse-report forwarding all use it, and mouse-report or alternate-screen
+forwarding caps each wheel event at 8 lines. On Linux and Windows, Shift+wheel stays
+local and scrolls vertically; macOS converts Shift+wheel to horizontal before Rune
+receives it. Fractional remainders stay within one destination, and whole notches after
+fractional high-resolution ticks are recovered. Sidebar, Settings and popup scrolling
+keep Rune's own wheel step. **Copy on
+selection** and **Primary selection** work as described in [Terminal, search,
+selection and clipboard](terminal.md#selection-and-local-history); both default off.
+**Shift+middle-click paste** (`terminal.shift_middle_click_paste`, off by default and
+saved only when on) appears under Primary selection while that is on, and lets
+Shift+middle-click paste the primary selection into a program that tracks the
+mouse. Turning Primary selection off disables it but keeps the choice.
+**Clipboard read access** (Settings → Terminal → Permissions,
+`terminal.clipboard_read`, default `"ask"` and omitted from `workspace.json` at
+the default; other values `"allow"` and `"deny"`, with unknown values falling
+back to `"ask"`) controls whether live programs in the focused, owned terminal
+pane may read the clipboard over OSC 52 ([Clipboard
+(OSC 52)](terminal.md#clipboard-osc-52)). Selection
 foreground/background each offer Theme, Cell foreground and Cell background; equal
 cell-derived colours use the cell's other colour for legibility. Rounded corners
 are opt-in, preserving existing square selections. **Show key sequence hints**
@@ -645,23 +837,50 @@ limits](parity-2026-11/M2.6.md) and [font weights and live font
 changes](parity-2026-11/font-weights.md).
 
 A host's default shell (empty means the server user's login shell) is used for
-every new session, tab and split this client creates on that host. New tabs and
-splits start in the source pane's shell directory on that server: a new tab or
-split uses the focused pane; a pane-menu split uses the pane it names. The client
-asks the server for the shell's process directory, so no OSC 7 or local path
-lookup is needed; a foreground editor's directory is not used. If the read is
-unavailable or takes over one second, creation uses the server's default
-directory. Rex falls back to its home directory if the inherited directory no
-longer exists. New sessions keep their existing default.
+every new session, tab and split this client creates on that host. Pane splits
+always start in the source pane's shell directory on that server: a split uses
+the focused pane, or the pane named by its menu. The client asks the server for
+the shell's process directory, so no OSC 7 or local path lookup is needed; a
+foreground editor's directory is not used. If the read is unavailable or takes
+over one second, creation uses the server's default directory. Rex falls back to
+its home directory if the inherited directory no longer exists. New sessions keep
+their existing default.
+
+**New tab working directory** (Settings → Terminal → Tabs,
+`terminal.new_tab_cwd`) chooses where new tabs created from `client.tab.new`,
+Commands, the toolbar `+` button, slot menus and tab menus start:
+
+- **Inherit focused pane** (`"inherit"`, the default and omitted from
+  `workspace.json`): inherits the source pane's shell directory on the server, as
+  pane splits do.
+- **Home directory (~)** (`"home"`): omits `cwd` from `session.new_window` so the
+  server starts the new tab in the server user's home directory on both local
+  and remote hosts.
+- **Custom directory** (`"custom"`): starts in the absolute path saved under
+  `terminal.new_tab_cwd_path` on the tab's host (edited in the **Custom
+  directory** field). Rex Server does not expand `~/…` in `options.cwd`, and
+  Rex Rune never expands `~` against the local `$HOME` (choose **Home directory
+  (~)** for the server user's home directory). A blank or whitespace-only path
+  omits `cwd` so the server starts in its home directory, and Rex falls back to
+  its home directory if the path does not exist on that host.
+
+A `client.tab.new` keybinding can also pass `{"cwd": "/path/on/host"}` in
+`shortcuts.json` to override the setting for that shortcut (using an absolute
+path on that host, since Rex Server does not expand `~/…` there).
 
 ## Integrations, notifications and sounds
 
 Settings → Integrations installs, updates or removes Rex's skill and session hooks
-for Claude Code, Codex, OpenCode, Pi and OMP on this machine with the local `rex
-skill` command. OMP reads the shared `~/.agents/skills/rex` skill used by Codex,
-OpenCode and Pi; it does not have a Rex session hook. `rex skill` has no OMP agent
-yet, so until it does, OMP's row changes Pi's skill: installing or removing it for
-one does the same for the other. Each agent's row shows its state as a chip
+for Claude Code, Codex, OpenCode, Pi, Antigravity and OMP on this machine with the
+local `rex skill` command. Antigravity (`agy`) needs Rex 1.1.0-preview.1 or newer;
+an older `rex` does not list it in `rex skill status`, so its row is not shown and
+the other agents work as before. Antigravity writes its skill to the shared
+`~/.agents/skills/rex` directory used by Codex, OpenCode, Pi and OMP (OMP through
+Pi), and its session-start hook to `~/.gemini/config/hooks.json`; Rex reports its
+unsupported UserPromptSubmit hook as skipped, which the preview omits. OMP does not
+have a Rex session hook. `rex skill` has no OMP agent yet, so until it does, OMP's
+row changes Pi's skill: installing or removing it for one does the same for the
+other. Each agent's row shows its state as a chip
 (Installed, Update available, Not installed, Not found, Conflict or Unreadable)
 beside the actions that state allows, and a skill several agents share is noted
 once under the list. **Check again** refreshes the list. Every change is
@@ -690,8 +909,8 @@ Opening the list does not mark tabs seen; muted tabs are omitted.
 
 An age such as `4m` measures a state this client watched begin. **`reported 4m`**
 means the baseline report arrived four minutes ago, not that the state began
-then. The state may be older. Unknown ages are omitted; only the open list
-refreshes its elapsed labels, and those ages pause while the computer sleeps.
+then. The state may be older. Unknown ages are omitted; only visible activity views
+refresh their elapsed labels, and those ages pause while the computer sleeps.
 See [elapsed-time meaning](parity-2026-11/M3.2-elapsed-time.md).
 
 The chip counts known, unmuted, out-of-sight tabs that need you or have errors.

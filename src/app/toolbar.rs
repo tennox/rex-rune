@@ -5,10 +5,11 @@
 //! Tooltips name each control's shortcut from the effective keymap (`keycaps.rs`), never from a
 //! literal.
 use super::{
+    pane_header::{FULL_BUTTONS, action_width},
     panel::Intent,
     tab_rail,
     theme::*,
-    widgets::{chrome_button, chrome_button_in, glyph},
+    widgets::{chrome_button, chrome_button_in, glyph, offline_word},
     window_controls,
     workspace::Workspace,
 };
@@ -74,8 +75,8 @@ fn narrow_bar(s: &Workspace) -> bool {
     s.bar_room() < NARROW_BAR
 }
 
-fn ordinary_tabs(s: &Workspace) -> bool {
-    !s.slots.in_workspace() && !s.sidebar_tabs()
+pub(super) fn ordinary_tabs(s: &Workspace) -> bool {
+    !s.slots.in_workspace() && (!s.sidebar_tabs() || s.settings.interface.keep_tabs_in_toolbar)
 }
 
 fn item_count(s: &Workspace) -> usize {
@@ -150,7 +151,7 @@ fn over(s: &Workspace, split: bool) -> f32 {
             102.
         }),
         divider.then_some(7.),
-        merged.then_some(super::pane_header::action_width(4)),
+        merged.then_some(action_width(FULL_BUTTONS)),
         (merged && super::title_row::has_strip(s)).then_some(64.),
     ];
     let drawn = parts.iter().flatten();
@@ -225,10 +226,10 @@ pub(super) fn shortfall(s: &Workspace) -> Budget {
         } else {
             GAP
         },
-        // Compact actions remove two pane buttons and the divider. Retry,
+        // Compact actions remove three pane buttons and the divider. Retry,
         // when present, also moves out of the title row.
         title_shortfall: (left
-            - (super::pane_header::action_width(4) - super::pane_header::action_width(2))
+            - (action_width(FULL_BUTTONS) - action_width(2))
             - 7.
             - GAP
             - if s.unified_title && super::title_row::has_strip(s) {
@@ -268,10 +269,10 @@ pub(super) fn identity(s: &Workspace, budget: &Budget) -> El {
             || floor < IDENTITY_MIN);
     // On a crowded bar keep the session's name. The full identity is still
     // in the tooltip and accessible name, and connection trouble takes priority.
-    let detail = if workspace.is_some() {
+    let detail = if workspace.is_some() || s.first_run() {
         None
     } else if !model.connected {
-        Some(("Reconnecting", p.warning_on_chip))
+        Some((offline_word(model, "Reconnecting"), p.warning_on_chip))
     } else if !tight && s.hosts.iter().filter(|h| h.model.connected).count() > 1 {
         Some((host.as_str(), p.muted_on_track))
     } else {
@@ -383,10 +384,17 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
             .on_secondary_press(move |s: &mut Workspace, p, _| {
                 s.pin_menu(menu.clone(), (p.x, p.y));
             })
-            .children(
-                (active && translucent)
-                    .then(|| super::theme::see_through(p.surface_active_tab, 8., 1.)),
-            )
+            .children(active.then(|| {
+                // A stale session view can show both a pin and its regular tab
+                // as selected after a transfer. Only the current handle moves.
+                if s.model().selected.as_deref().is_some_and(|session| {
+                    s.shown_pin_index(s.active, session, &pin.window) == Some(index)
+                }) {
+                    tab_rail::selection(s, None)
+                } else {
+                    tab_rail::selection_fill(s, 8.)
+                }
+            }))
             .child(host_glyph(
                 s,
                 format!("pinned-host:{index}"),
@@ -407,11 +415,7 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
                     .shrink(),
             );
         if active {
-            item = tab_rail::follow_selected(item, None, format!("pinned-tab:{index}"))
-                .border(1., border_strong());
-            if !translucent {
-                item = item.fill(rgb(p.surface_active_tab));
-            }
+            item = tab_rail::follow_selected(item, None, format!("pinned-tab:{index}"));
         } else {
             item = item.hover(tint(0.09));
         }

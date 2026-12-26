@@ -172,6 +172,7 @@ fn a_window_that_fell_back_to_a_host_keeps_another_windows_choice() {
                 endpoint: endpoint(i),
                 remote_control: false,
                 prompts: true,
+                pause_retries: false,
                 collapsed: false,
                 shell: None,
                 shared: None,
@@ -206,7 +207,7 @@ fn a_window_that_fell_back_to_a_host_keeps_another_windows_choice() {
     let saved = Settings::load(&path).unwrap();
     assert_eq!(saved.last_host, Some(endpoint(1)));
     assert_eq!(saved.chrome_theme.id(), "s2-dark");
-    let raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let raw: Value = serde_json::from_slice(&fs::read(&chooser.state_path).unwrap()).unwrap();
     assert_eq!(
         raw["sidebar_width"], 250.4,
         "the rounded width is not a change"
@@ -382,4 +383,66 @@ fn chrome_appearance_draws_at_normal_and_minimum_size() {
         ));
         camera.snap(&mut rt, &format!("chrome-picker-{name}"));
     }
+}
+
+/// A window following the system, as a fresh install's is, on a desktop that said `desktop`.
+fn following(desktop: crate::app::platform::appearance::Desktop) -> Runtime<Workspace> {
+    let mut ws = workspace();
+    ws.theme_dirs = ThemeDirs {
+        user: None,
+        system: vec![],
+    };
+    ws.settings.match_system_appearance = true;
+    ws.chrome.desktop = desktop;
+    let mut rt = polled_runtime_at(ws, (640., 480.));
+    // Rune answers dark where a Linux desktop states no preference.
+    rt.set_system_dark(true);
+    rt.frame(1. / 60.);
+    rt
+}
+
+#[test]
+fn a_desktop_with_no_preference_is_drawn_light_while_following_the_system() {
+    use crate::app::platform::appearance::Desktop;
+    let rt = following(Desktop::Neither);
+    assert_eq!(rt.state.current_chrome_slot(), ChromeSlot::Light);
+    assert_eq!(rt.state.settings.light_chrome_theme.id(), "merino-light");
+    assert!(!palette().dark);
+    assert!(!rt.state.chrome.palette.dark);
+    assert!(!rt.state.chrome.native_follows(&rt.state.settings));
+    assert_eq!(
+        crate::app::theme::native_scheme(
+            rt.state.chrome.native_follows(&rt.state.settings),
+            &rt.state.chrome.palette
+        ),
+        rune::ColorScheme::Light,
+        "native popups match the light palette"
+    );
+    drop(rt);
+
+    let rt = following(Desktop::Dark);
+    assert_eq!(rt.state.current_chrome_slot(), ChromeSlot::Dark);
+    assert!(palette().dark);
+    assert_eq!(rt.state.settings.dark_chrome_theme, ChromeTheme::Midnight);
+    assert_eq!(
+        rt.state.chrome_choice(ChromeSlot::Dark).1.palette.ground,
+        palette().ground,
+        "Midnight"
+    );
+    assert!(rt.state.chrome.native_follows(&rt.state.settings));
+    drop(rt);
+
+    let rt = following(Desktop::Unread);
+    assert!(palette().dark, "an unread desktop keeps Rune's answer");
+    drop(rt);
+
+    // A manual theme is never changed by what the desktop says.
+    let mut ws = workspace();
+    ws.chrome.desktop = Desktop::Neither;
+    let mut rt = polled_runtime_at(ws, (640., 480.));
+    rt.set_system_dark(true);
+    rt.frame(1. / 60.);
+    assert!(!rt.state.settings.match_system_appearance);
+    assert_eq!(rt.state.current_chrome_slot(), ChromeSlot::Manual);
+    assert!(palette().dark, "the manual default theme is dark");
 }

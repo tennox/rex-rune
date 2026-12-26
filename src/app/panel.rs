@@ -44,8 +44,13 @@ pub enum Intent {
     SwitchHost(usize),
     MovePaneTo(String),
     RetryHost(usize),
+    /// Move a saved host up (`-1`) or down (`1`) among those the sidebar lists.
+    MoveHost(HostId, isize),
+    /// Pause or resume an `ssh://` host's automatic retries.
+    PauseRetries(HostId, bool),
     /// Open the sidebar host filter list.
     OpenHostFilter,
+    SidebarFilter(super::sidebar::Filter),
     /// Show every saved host in the sidebar, and close the filter list.
     HostFilterAll,
     /// Show only connected hosts in the sidebar, and close the filter list.
@@ -169,6 +174,8 @@ impl Intent {
             Self::Window(_, tab) => match tab {
                 TabAction::Rename => ("client.tab.rename", Value::Null),
                 TabAction::Mute => ("client.tab.mute", Value::Null),
+                // A menu row only: no action copies a link.
+                TabAction::CopyLink => return None,
                 TabAction::Pin => (super::pinned_tabs::PIN, Value::Null),
                 // The target's tab, which the focused slot's may not be.
                 TabAction::OpenInSplitRight | TabAction::OpenInSplitDown => return None,
@@ -291,12 +298,17 @@ pub enum SessionAction {
     Rename,
     MoveUp,
     MoveDown,
+    /// Copy its `rex://session` link; nothing is sent to the server.
+    CopyLink,
     Close,
 }
 
 #[derive(Clone, Debug)]
 pub struct PaneTarget {
     pub host: usize,
+    pub host_id: HostId,
+    pub epoch: u64,
+    pub window: Option<String>,
     pub session: String,
     pub block: String,
     /// The server's label for the pane, which Rename starts from.
@@ -535,6 +547,10 @@ pub enum PanelKind {
     Discover,
     /// Confirm forgetting a saved host; its server and programs are untouched.
     RemoveHost(usize),
+    /// Confirm a local file or app link a terminal printed, against the pane that printed it.
+    OpenLink(super::terminal_links::PendingLink),
+    /// Ask before answering a live OSC 52 clipboard read query from the focused owned pane.
+    ClipboardRead(super::clipboard_read::PendingClipboardRead),
     Confirm {
         method: String,
         payload: Value,
@@ -562,6 +578,7 @@ pub enum PanelKind {
     /// Download a file from the captured pane's machine; see `downloads.rs`.
     Download(super::downloads::Dialog),
     PairDevice(super::pair_device::Dialog),
+    PairingSheet(super::server_pairing::Sheet),
     Prompt(super::prompts::PromptKey),
     Directory(super::directory::Browser),
     /// The Downloads popover: this launch's transfers.
@@ -585,6 +602,7 @@ pub struct Panel {
     pub activity_refresh: Option<std::time::Instant>,
     pub server_refresh: Option<std::time::Instant>,
     pub stop_server: Option<super::server_page::StopTarget>,
+    pub pairing_remove: Option<super::server_pairing::RemoveTarget>,
     /// The built-in Tailscale change a confirmation was opened for.
     pub tailscale: Option<super::server_tailscale::TailscaleTarget>,
     pub error: Option<String>,
@@ -597,6 +615,8 @@ pub struct Panel {
     pub resume_row: bool,
     /// The tab a tab menu, its rename form or its close confirmations act on.
     pub tab: Option<TabTarget>,
+    /// With both tab lists visible, the menu follows the list that opened it.
+    pub vertical_tab_menu: bool,
     pub back: Option<Box<Panel>>,
     pub anchor: Option<(f32, f32)>,
     /// The trigger to return focus to. A list also uses it as the anchor
@@ -606,12 +626,26 @@ pub struct Panel {
     pub rename: Option<(SessionTarget, TextEdit)>,
     /// For `Form::AddHost`: whether to save the new host to Rex's shared host list (`hosts.put`).
     pub save_shared: bool,
+    /// For the host forms: **Pause automatic retries**, shown while the endpoint is `ssh://`.
+    pub pause_retries: bool,
     /// For `Form::EditHost` / `PanelKind::RemoveHost`: the host's `shared.id` when the panel
     /// opened, so a stale dialog cannot mutate a host whose shared link changed meanwhile.
     pub opened_shared_id: Option<String>,
 }
 
 impl Panel {
+    /// Whether this is a host form for a host reached over SSH, as its endpoint reads now.
+    pub fn edits_ssh_host(&self) -> bool {
+        match &self.kind {
+            PanelKind::Form(Form::AddSsh(_)) => true,
+            PanelKind::Form(Form::AddHost | Form::Discovered(_) | Form::EditHost(_)) => self
+                .inputs
+                .get(1)
+                .is_some_and(|endpoint| rex_rune::ssh::is_endpoint(endpoint.text.trim())),
+            _ => false,
+        }
+    }
+
     /// A finder row can move between pointer down and release. Give it a
     /// stable key distinct from the same terminal in the rail.
     pub fn entry_key(&self, index: usize, id: Option<&str>) -> String {
@@ -645,6 +679,7 @@ impl Panel {
             activity_refresh: None,
             server_refresh: None,
             stop_server: None,
+            pairing_remove: None,
             tailscale: None,
             error: None,
             target: None,
@@ -653,11 +688,13 @@ impl Panel {
             layer_invalid: false,
             resume_row: false,
             tab: None,
+            vertical_tab_menu: false,
             back: None,
             anchor: None,
             anchor_to: None,
             rename: None,
             save_shared: false,
+            pause_retries: false,
             opened_shared_id: None,
         }
     }
@@ -695,6 +732,8 @@ impl Panel {
             | PanelKind::SshAgents
             | PanelKind::Choice(_)
             | PanelKind::Discover
+            | PanelKind::OpenLink(_)
+            | PanelKind::ClipboardRead(_)
             | PanelKind::RemoveHost(_)
             | PanelKind::Confirm { .. }
             | PanelKind::StartSsh { .. }
@@ -705,6 +744,7 @@ impl Panel {
             | PanelKind::AgentChange { .. }
             | PanelKind::Download(_)
             | PanelKind::PairDevice(_)
+            | PanelKind::PairingSheet(_)
             | PanelKind::Prompt(_)
             | PanelKind::Directory(_)
             | PanelKind::Downloads => false,
@@ -828,7 +868,7 @@ impl Entry {
 
 impl Workspace {
     /// A sidebar session's menu, in groups: Switch (unless current); Rename, Move up and down
-    /// within its host; Close, last and destructive. An offline host keeps Switch and offers
+    /// within its host, and Copy session link; Close, last and destructive. An offline host keeps Switch and offers
     /// Retry and Edit host… before Close, with the rest unavailable.
     fn session_entries(&self, target: &SessionTarget) -> Vec<Entry> {
         let host = &self.hosts[target.host].model;
@@ -907,6 +947,16 @@ impl Workspace {
             entry.enabled = enabled && host.connected;
             entries.push(entry);
         }
+        // A link names the saved host and the session: offline too, as Mute tab is.
+        entries.push(
+            Entry::new(
+                "Copy session link",
+                "",
+                "",
+                Intent::Session(target.clone(), SessionAction::CopyLink),
+            )
+            .in_section(1 + multi),
+        );
         if !host.connected {
             entries.push(
                 Entry::new("Retry connection", "", "", Intent::RetryHost(target.host))
@@ -939,7 +989,7 @@ impl Workspace {
     /// The sidebar's host filter list: whether every host, only online hosts, or chosen hosts
     /// are listed, then one checkbox row per saved host. A host row's body selects that host
     /// alone; its checkbox toggles the host without closing the list.
-    fn host_filter_entries(&self) -> Vec<Entry> {
+    pub(super) fn host_filter_entries(&self) -> Vec<Entry> {
         use rex_rune::settings::HostFilter;
         let filter = &self.settings.sidebar_host_filter;
         let online = self
@@ -993,9 +1043,10 @@ impl Workspace {
         entries
     }
 
-    /// A sidebar host header's menu, in groups: New session; Retry while offline and Start
-    /// personal server… when it applies; Default shell… and Edit host…; Remove host…, last and
-    /// destructive (not for the only host).
+    /// A sidebar host header's menu, in groups: New session; Retry while offline, Pause or
+    /// Resume automatic retries for an SSH host and Start personal server… when it applies;
+    /// Default shell…, Edit host…, Move up and Move down;
+    /// Remove host…, last and destructive (not for the only host).
     fn host_entries(&self, host: usize) -> Vec<Entry> {
         let connected = self.hosts[host].model.connected;
         let mut create = Entry::new("New session", "", "", Intent::CreateOn(host, None));
@@ -1005,6 +1056,17 @@ impl Workspace {
             entries.push(
                 Entry::new("Retry connection", "", "", Intent::RetryHost(host)).in_section(1),
             );
+        }
+        let saved = &self.settings.hosts[host];
+        if rex_rune::ssh::is_endpoint(&saved.endpoint) {
+            let pause = !saved.pause_retries;
+            let label = if pause {
+                "Pause automatic retries"
+            } else {
+                "Resume automatic retries"
+            };
+            let intent = Intent::PauseRetries(self.hosts[host].id, pause);
+            entries.push(Entry::new(label, "", "", intent).in_section(1));
         }
         if self.can_start_ssh(host) {
             entries.push(
@@ -1053,6 +1115,13 @@ impl Workspace {
         .in_section(2);
         edit.enabled = blocked.is_none();
         entries.push(edit);
+        // The order is this client's, so a shared or offline host moves like any other.
+        for (label, delta) in [("Move up", -1), ("Move down", 1)] {
+            let intent = Intent::MoveHost(self.hosts[host].id, delta);
+            let mut entry = Entry::new(label, "", "", intent).in_section(2);
+            entry.enabled = self.host_beside(host, delta).is_some();
+            entries.push(entry);
+        }
         let mut remove = Entry::new(
             "Remove host…",
             blocked.as_deref().unwrap_or(""),
@@ -1169,7 +1238,7 @@ impl Workspace {
             return self.program_resume_entries(target, &lower);
         }
         if matches!(panel.kind, PanelKind::HostFilter) {
-            return self.host_filter_entries();
+            return self.sidebar_filter_entries();
         }
         if let PanelKind::Fonts(pick) = panel.kind {
             return self.font_entries(pick);
@@ -1301,7 +1370,7 @@ impl Workspace {
             return self.host_entries(host);
         }
         if let (PanelKind::Window, Some(target)) = (&panel.kind, &panel.tab) {
-            let mut entries = self.tab_entries(target);
+            let mut entries = self.tab_entries(target, panel.vertical_tab_menu);
             // The shortcuts act on the session on screen; another session's tab shows none.
             if self.tab_on_screen(target) {
                 self.shortcut_details(&mut entries);

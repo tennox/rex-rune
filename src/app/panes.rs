@@ -3,7 +3,7 @@
 //! in the gutters, and empty states. A tab with a single pane draws it edge to edge instead.
 //! Compact density removes card decorations and gaps from tiled panes. Where a header is,
 //! and whether it is a row or floats over the terminal, is `pane_header`'s to say.
-//! Cards spring when the layout changes; the terminal grid inside never animates.
+//! Cards, grids and split handles share one layout, including during sidebar changes.
 use super::{
     activity::{PaneProgram, pane_activity, progress_bar, tab_progress, tab_word},
     dialogs::Toasts,
@@ -12,26 +12,23 @@ use super::{
     panel::{Form, Intent, PanelKind},
     slots::{SlotCtx, SlotDrag, SlotState},
     tab_icons,
-    term::{self, CursorLook, GridLook, Metrics, MouseGesture},
+    term::{self, CursorLook, GridLook, Metrics, MouseGesture, PrimaryPress},
     theme::*,
-    widgets::{Pill, glyph, pill},
+    widgets::{Pill, glyph, offline_word, pill},
     workspace::{DividerDrag, Workspace},
 };
 use rex_rune::{
-    connection::Command,
+    connection::{
+        Command,
+        block_ui::{BlockUi, BlockUiExt, availability_detail, is_unavailable},
+    },
     layers, layout,
     settings::{PaneDensity, PaneHeader},
     terminal::selection::Phase as SelectionPhase,
 };
-use rexrs::api::session::Window;
+use rexrs::api::session::{LayerBlock, Window};
 use rune::{Cursor, El, Phase, PointerButton, PointerEvent, Tx, WheelEvent, col, el, row, text};
 use std::borrow::Cow;
-
-/// Lines one notch of a mouse wheel scrolls (the classic desktop default — Windows'
-/// wheel scroll lines is 3). A notch reaches `on_wheel` as points scaled by the OS line
-/// height (120 on Linux), so deriving lines from `dy` made the jump depend on the cell
-/// height — five rows at a 24pt cell. The raw notch count does not.
-const WHEEL_LINES: f32 = 3.;
 
 /// The area cards are laid out in, in the pane area's own points.
 pub(super) fn inner(s: &Workspace) -> [f32; 4] {
@@ -121,6 +118,32 @@ enum CardState {
     Focused,
     Target,
     Plain,
+}
+
+fn window_block<'a>(window: &'a Window, block: &str) -> Option<&'a LayerBlock> {
+    window
+        .layers
+        .iter()
+        .flat_map(|layer| &layer.blocks)
+        .find(|b| b.block_id.as_deref() == Some(block))
+}
+
+/// A centered message in a pane that has no terminal grid to draw yet.
+fn pane_message(block: &str, kind: &str, title: &str, detail: Option<String>) -> El {
+    col()
+        .key(format!("{kind}:{block}"))
+        .grow(1.)
+        .center()
+        .gap(4.)
+        .child(text(title).font(ui(13.)).color(rgb(muted())))
+        .children(detail.map(|detail| {
+            text(detail.clone())
+                .font(ui(11.))
+                .color(rgb(muted()))
+                .max_w(360.)
+                .center()
+                .help(detail)
+        }))
 }
 
 /// Return the header, any Retry below it and the horizontal span of its visible controls.
@@ -241,9 +264,7 @@ fn header(
             s.clear_focus_history_walk();
             if s.focused_key().as_ref() != Some(&key) {
                 s.exit_copy_mode();
-                if let Some(t) = s.terminals.get(&key) {
-                    let _ = t.connection.commands.focus();
-                }
+                s.focus_terminal(&key);
             }
             tx.blur();
         })
@@ -270,7 +291,7 @@ fn header(
             &format!("pane-icon:{block}"),
             &icons,
             focused,
-            s.settings.interface.tab_icon_color,
+            &s.settings.interface,
             fade,
         )
     } else {
@@ -357,15 +378,10 @@ fn pane_name_in(s: &Workspace, cx: SlotCtx<'_>, window: &Window, block: &str) ->
     if cx.id.is_none() {
         return s.pane_name(block);
     }
-    window
-        .layers
-        .iter()
-        .flat_map(|l| &l.blocks)
-        .find(|b| b.block_id.as_deref() == Some(block))
-        .map_or_else(
-            || "Terminal".into(),
-            |b| super::activity::pane_name(cx.model, b, s.generated_titles()),
-        )
+    window_block(window, block).map_or_else(
+        || "Terminal".into(),
+        |b| super::activity::pane_name(cx.model, b, s.generated_titles()),
+    )
 }
 
 /// The tab's words for this pane alone, at `size`; Done and Bell stay with the tab, which
@@ -403,7 +419,8 @@ fn pane_word_el(
     }
 }
 
-/// The exception strip for a pane that is reconnecting, with its Retry action.
+/// The exception strip for a pane that is reconnecting, with its Retry action. A pane still
+/// opening its first stream is blank, not reconnecting, and has none.
 pub(super) fn strip(s: &Workspace, block: &str, width: f32, m: &Metrics) -> Option<El> {
     strip_in(s, s.slot_ctx(None)?, block, width, m)
 }
@@ -413,23 +430,60 @@ fn strip_in(s: &Workspace, cx: SlotCtx<'_>, block: &str, width: f32, m: &Metrics
     let slot = cx.id;
     let t = s.terminals.get(&key)?;
     let status = t.status();
-    if status.live {
+    if !status.shows_strip() {
         return None;
     }
+    let availability = cx
+        .window
+        .and_then(|window| window_block(window, block))
+        .and_then(|b| b.availability.as_ref());
+    let tone = rgb(palette().warning_on_chip);
+    // The server brings the block back by itself. There is no Retry: a new stream would be
+    // refused, and it would drop one that may still be good.
+    if status.control
+        && let Some(a) = availability
+    {
+        let (short, reason) = if is_unavailable(a) {
+            ("Unavailable", "Block unavailable · input paused")
+        } else {
+            ("Starting", "Starting block · input paused")
+        };
+        let help = match availability_detail(a) {
+            Some(detail) => format!("{reason} · {detail}"),
+            None => reason.to_owned(),
+        };
+        let words = if width < 360. { short } else { reason };
+        return Some(
+            row().key("strip").center_y().shrink().min_w(0.).child(
+                text(words)
+                    .font(medium(11.5))
+                    .color(tone)
+                    .help(help)
+                    .truncate()
+                    .shrink(),
+            ),
+        );
+    }
     let hidden = t.hidden_rows(m.cell);
-    let mut reason = "Reconnecting · input paused".to_owned();
+    let mut reason = if cx.model.awaits_retry() {
+        "Automatic retries paused · input paused"
+    } else {
+        "Reconnecting · input paused"
+    }
+    .to_owned();
     if hidden > 0 {
         reason.push_str(&format!(
             " · {hidden} row{} hidden",
             if hidden == 1 { "" } else { "s" }
         ));
     }
-    let help = if status.status.is_empty() {
+    let help = if cx.model.awaits_retry() {
+        format!("{reason} · {}", cx.model.status_line())
+    } else if status.status.is_empty() {
         reason.clone()
     } else {
         format!("{reason} · {}", status.status)
     };
-    let tone = rgb(palette().warning_on_chip);
     let retry = row()
         .key(format!("strip-action:{block}"))
         .role("button")
@@ -477,6 +531,7 @@ pub(super) fn outlines(s: &Workspace, window: &Window, flat: bool) -> bool {
 
 /// `card_bleed` fills the pane area. Compact density also draws flat, at its own bounds.
 /// `faded` is whether Fade inactive panes dims this pane, decided once for its slot.
+/// A flat card's ring is returned separately, for the caller to paint above the dividers.
 #[allow(clippy::too_many_arguments)]
 fn pane_card(
     s: &Workspace,
@@ -490,7 +545,7 @@ fn pane_card(
     card_bleed: bool,
     faded: bool,
     toasts: &mut Option<Toasts>,
-) -> (El, Option<[f32; 2]>) {
+) -> (El, Option<[f32; 2]>, Option<El>) {
     let floating = layers::layer_of(window, block).is_some_and(layers::floating);
     let translucent = s.background_opacity() < 1.0 && !floating;
     let flat = card_bleed || cx.id.is_some() && !floating;
@@ -536,9 +591,8 @@ fn pane_card(
         .key(format!("pane:{block}"))
         .absolute(rect[0], rect[1])
         .size(rect[2], rect[3])
-        .motion(SNAPPY)
-        // Cards appear and leave at once (a tab or session switch never crossfades terminals);
-        // only a card that stays springs to its new place.
+        // Move the clipped card as a unit. The live grid takes its final size immediately.
+        .motion(chrome_motion())
         .transition(no_presence())
         .on_secondary_press(move |s: &mut Workspace, p, tx| {
             if let Some(slot) = slot {
@@ -598,7 +652,9 @@ fn pane_card(
         };
     let ring = bleed && (outlined || s.drop_hover.as_ref() == Some(&key));
     let mut frame = None;
-    if !bleed {
+    if bleed {
+        c = c.clip_rounded(0.);
+    } else {
         let (weight, mut rim) = match state {
             CardState::Focused if outlined => (1., rgb(palette().focus_border)),
             CardState::Target => (1.5, rgb(accent())),
@@ -621,7 +677,11 @@ fn pane_card(
                 c.border(weight, rim)
                     .box_shadow(shadow(0., 12., 32., drop_shadow(0.45))),
             );
-            c = col().w_full().h_full().clip_rounded(radius);
+            c = col()
+                .w_full()
+                .h_full()
+                .clip_rounded(radius)
+                .transition(no_presence());
         } else {
             c = c.clip_rounded(radius).border(weight, rim);
         }
@@ -645,7 +705,8 @@ fn pane_card(
                 if clear > 0. {
                     c = c.child(el().key("pane-header-clear").w_full().h(clear));
                 }
-                c = c.child(row);
+                // The floating variant already fades its entire surface.
+                c = c.child(row.transition(fade_in()));
                 (None, retry)
             } else {
                 (Some(pane_header::floating(row, radius, top)), retry)
@@ -715,12 +776,12 @@ fn pane_card(
                 });
             }
             let grid = grid
-                // The terminal never animates: not its cells, colours or place, even while the
-                // card around it springs. The card clips it.
+                // Cell and colour changes take effect on the frame they arrive.
                 .instant_changes()
                 .motion(STILL)
                 .on_layout_tx(move |s: &mut Workspace, r, tx| {
                     let cell = s.metrics().cell;
+                    let visible_focused = s.pane_visible_in_focused_window(&k1);
                     let Some(t) = s.terminals.get_mut(&k1) else {
                         return;
                     };
@@ -730,7 +791,7 @@ fn pane_card(
                     let old_grid = ((t.rect[2] / cell.0).floor(), t.visible_rows(cell));
                     let old_corner = t.find.corner;
                     t.rect = r;
-                    t.resize_if_owner(cell);
+                    t.resize_if_owner(cell, visible_focused);
                     let same_grid = old_grid == ((r[2] / cell.0).floor(), t.visible_rows(cell));
                     s.place_find(&k1);
                     if same_grid && s.terminals[&k1].find.corner == old_corner {
@@ -746,10 +807,6 @@ fn pane_card(
                     let cell = s.metrics().cell;
                     let focused = s.focused_key().as_ref() == Some(&k2);
                     let copies = s.settings.terminal.copy_on_selection || s.primary_selection();
-                    // A middle click pastes the primary selection where the program does not
-                    // track the mouse; over one that does, Shift is the override that pastes,
-                    // as xterm, Ghostty and Alacritty give it.
-                    let paste_primary = s.primary_selection();
                     let button = match tx.button() {
                         PointerButton::Primary => "left",
                         PointerButton::Middle => "middle",
@@ -769,10 +826,10 @@ fn pane_card(
                         if d.phase == Phase::Down {
                             let same_pane = s.copy_mode_on(&k2);
                             s.exit_copy_mode();
+                            if !same_pane && !focused {
+                                s.focus_terminal(&k2);
+                            }
                             if let Some(t) = s.terminals.get_mut(&k2) {
-                                if !same_pane && !focused {
-                                    let _ = t.connection.commands.focus();
-                                }
                                 t.mouse = None;
                                 t.mouse_cell = Some(t.cell_at(d.x, d.y, cell));
                                 t.pressed_link = None;
@@ -782,31 +839,37 @@ fn pane_card(
                         }
                         return;
                     }
+                    let primary = super::platform::keys::primary(tx.mods());
+                    let options = s.link_options(k2.0, primary);
+                    let shift_pastes = s.shift_middle_click_paste();
+                    if d.phase == Phase::Down && !focused {
+                        s.focus_terminal(&k2);
+                    }
                     let Some(t) = s.terminals.get_mut(&k2) else {
                         return;
                     };
                     let mods = tx.mods();
                     let at = t.cell_at(d.x, d.y, cell);
                     if d.phase == Phase::Down {
-                        t.primary_press =
-                            (button == "middle" && paste_primary && (!t.tracking() || mods.shift))
-                                .then_some((d.x, d.y));
-                        if !focused {
-                            let _ = t.connection.commands.focus();
-                        }
+                        let over_tracking = mods.shift && shift_pastes;
+                        t.primary_press = (button == "middle" && (!t.tracking() || over_tracking))
+                            .then_some(PrimaryPress {
+                                at: (d.x, d.y),
+                                over_tracking,
+                                dragged: false,
+                            });
                         // Ctrl+click opens a link, even over a program that tracks the mouse.
                         t.pressed_link = None;
                         if button == "left"
-                            && super::platform::keys::primary(mods)
-                            && let Some((_, link)) = t.link_at(d.x, d.y, cell)
+                            && primary
+                            && let Some((_, link)) = t.link_at(d.x, d.y, cell, options)
                         {
                             t.clear_selection();
                             t.mouse = None;
-                            t.pressed_link = Some(link.uri);
+                            t.pressed_link = Some(link);
                             return;
                         }
-                        // Shift keeps local selection, as Ghostty and xterm do, and over a
-                        // program that tracks the mouse it also makes a middle click paste.
+                        // Shift keeps local selection, as Ghostty and xterm do.
                         if t.tracking() && !mods.shift && t.status().live {
                             t.clear_selection();
                             t.mouse = Some(MouseGesture { button });
@@ -816,17 +879,16 @@ fn pane_card(
                         t.mouse = None;
                     }
                     // A Ctrl+press on a link opens it if released over the same link.
-                    if let Some(uri) = &t.pressed_link {
+                    if let Some(pressed) = &t.pressed_link {
                         if d.phase != Phase::Up {
                             tx.live_only();
                             return;
                         }
                         let same = t
-                            .link_at(d.x, d.y, cell)
-                            .is_some_and(|(_, l)| &l.uri == uri);
-                        let uri = t.pressed_link.take().filter(|_| same);
-                        if let Some(uri) = uri {
-                            s.open_link(uri);
+                            .link_at(d.x, d.y, cell, options)
+                            .is_some_and(|(_, l)| &l == pressed);
+                        if let Some(link) = t.pressed_link.take().filter(|_| same) {
+                            s.activate_link(&k2, link.target);
                         }
                         return;
                     }
@@ -848,16 +910,18 @@ fn pane_card(
                         return;
                     }
                     if button != "left" {
-                        if let Some((x, y)) = t.primary_press
-                            && (d.x - x).hypot(d.y - y) > 3.
+                        if let Some(press) = &mut t.primary_press
+                            && (d.x - press.at.0).hypot(d.y - press.at.1) > 3.
                         {
-                            t.primary_press = None;
+                            press.dragged = true;
                         }
-                        if d.phase == Phase::Up {
-                            let paste = t.primary_press.take().is_some();
-                            if paste {
-                                s.paste_primary(&k2.1);
-                            }
+                        // Escape and a lost focus end the gesture with a cancelled Up.
+                        if d.phase == Phase::Up
+                            && let Some(press) = t.primary_press.take()
+                            && !press.dragged
+                            && !d.cancelled()
+                        {
+                            s.paste_primary(&k2.1, press.over_tracking);
                         }
                         return;
                     }
@@ -889,6 +953,8 @@ fn pane_card(
                     let cell = s.metrics().cell;
                     let focused = s.focused_key().as_ref() == Some(&k4);
                     let in_copy = s.copy_mode_on(&k4);
+                    let primary = super::platform::keys::primary(tx.mods());
+                    let options = s.link_options(k4.0, primary);
                     let Some(t) = s.terminals.get_mut(&k4) else {
                         tx.live_only();
                         return;
@@ -898,8 +964,8 @@ fn pane_card(
                         return;
                     }
                     // Holding Ctrl shows the link a click would open.
-                    let link = if super::platform::keys::primary(tx.mods()) {
-                        t.link_at(p.x, p.y, cell)
+                    let link = if primary {
+                        t.link_at(p.x, p.y, cell, options)
                     } else {
                         None
                     };
@@ -913,6 +979,7 @@ fn pane_card(
                         || tx.mods().shift
                         || !focused
                         || t.mouse.is_some()
+                        || t.primary_press.is_some()
                         || !t.tracking()
                         || !t.status().live
                     {
@@ -951,9 +1018,7 @@ fn pane_card(
                     {
                         if !focused {
                             s.exit_copy_mode();
-                            if let Some(t) = s.terminals.get_mut(&k5) {
-                                let _ = t.connection.commands.focus();
-                            }
+                            s.focus_terminal(&k5);
                         }
                         if let Some(t) = s.terminals.get_mut(&k5) {
                             let at = t.cell_at(p.x, p.y, cell);
@@ -969,30 +1034,20 @@ fn pane_card(
                 .on_wheel(move |s: &mut Workspace, e: WheelEvent, tx| {
                     let scale = if e.precise { s.ui_scale() } else { 1. };
                     let cell = s.metrics().cell;
+                    let multiplier = s.settings.terminal.scroll_multiplier();
                     let in_copy = s.copy_mode_on(&k3);
                     let lines = {
                         let Some(t) = s.terminals.get_mut(&k3) else {
                             return false;
                         };
-                        // A notched wheel moves whole lines, read from the raw notch
-                        // count: `ticks` is present for line-delta wheels and survives
-                        // rune's Shift turn (which zeroes `dy` into `dx` there), so
-                        // one notch scrolls WHEEL_LINES rows — including Shift's
-                        // local turn. Page-granularity notches (`page`: Windows
-                        // WHEEL_PAGESCROLL, DOM_DELTA_PAGE) keep their points — a
-                        // notch is a screenful, not three rows — and so do
-                        // pixel-precise trackpad deltas; both divide by the cell
-                        // height, `unrouted_dy` carrying the vertical under Shift.
-                        let step = match (e.ticks, e.page) {
-                            (Some(ticks), false) => ticks * WHEEL_LINES,
-                            _ => e.unrouted_dy.unwrap_or(e.dy) / (cell.1 * scale),
-                        };
-                        t.scroll -= step;
-                        let lines = t.scroll.trunc();
-                        if lines != 0. {
-                            t.scroll -= lines;
-                        }
-                        lines
+                        t.wheel_lines(
+                            &e,
+                            cell.1,
+                            scale,
+                            multiplier,
+                            in_copy,
+                            &mut s.last_ticked_wheel,
+                        )
                     };
                     // Whether this turn changed what the view draws. A turn that only
                     // accumulates a sub-line delta, or forwards to the program, draws
@@ -1119,38 +1174,53 @@ fn pane_card(
                 body.grow(1.)
                     .min_h(0.)
                     .pt(top)
+                    .transition(no_presence())
                     .instant_changes()
                     .motion(STILL)
                     .child(content)
                     .children(veil),
             )
         }
-        None => c.child(
-            col().grow(1.).center().child(
-                text(if cx.model.connected {
-                    "Opening terminal…"
+        None => {
+            let block_info = window_block(window, block);
+            let availability = block_info.and_then(|b| b.availability.as_ref());
+            let message = if !cx.model.connected {
+                pane_message(block, "pane-waiting", "Waiting for host…", None)
+            } else if block_info
+                .is_some_and(|b| b.block_ui() == BlockUi::Unsupported && !b.may_be_terminal_ui())
+            {
+                let detail = availability
+                    .and_then(availability_detail)
+                    .unwrap_or_else(|| "Rex Rune can't display this block's interface yet.".into());
+                pane_message(
+                    block,
+                    "pane-unsupported",
+                    "Unsupported interface",
+                    Some(detail),
+                )
+            } else if let Some(a) = availability {
+                let title = if is_unavailable(a) {
+                    "Block unavailable"
                 } else {
-                    "Waiting for host…"
-                })
-                .font(ui(13.))
-                .color(rgb(muted())),
-            ),
-        ),
+                    "Starting block…"
+                };
+                pane_message(block, "pane-availability", title, availability_detail(a))
+            } else {
+                pane_message(block, "pane-opening", "Opening terminal…", None)
+            };
+            c.child(message)
+        }
     };
     // Flat terminal backgrounds cover the card's own paint. Draw the cue over
     // them without adding an inset or changing the grid when focus moves.
-    let c = if ring {
-        c.child(
-            el().key(format!("pane-outline:{block}"))
-                .absolute(0., 0.)
-                .size(rect[2], rect[3])
-                .border(1., rgb(palette().focus_border))
-                .inert()
-                .motion(STILL),
-        )
-    } else {
-        c
-    };
+    let ring = ring.then(|| {
+        el().key(format!("pane-outline:{block}"))
+            .absolute(rect[0], rect[1])
+            .size(rect[2], rect[3])
+            .border(1., rgb(palette().focus_border))
+            .inert()
+            .motion(chrome_motion())
+    });
     let c = if let Some(strip) = retry {
         let y = if matches!(placement, Placement::None | Placement::Title) {
             8.
@@ -1180,7 +1250,7 @@ fn pane_card(
         Some(frame) => frame.child(c),
         None => c,
     };
-    (card, controls)
+    (card, controls, ring)
 }
 
 fn empty_in(s: &Workspace, cx: SlotCtx<'_>) -> El {
@@ -1192,7 +1262,7 @@ fn empty_in(s: &Workspace, cx: SlotCtx<'_>) -> El {
             match s.slot_state(slot).unwrap_or(SlotState::Vacant) {
                 SlotState::Offline => (
                     "Host unavailable",
-                    cx.model.status.clone(),
+                    cx.model.status_line(),
                     (Intent::RetryHost(host), "Retry connection"),
                     None,
                 ),
@@ -1284,12 +1354,15 @@ fn empty_in(s: &Workspace, cx: SlotCtx<'_>) -> El {
                 })
             }));
     }
+    if s.first_run() {
+        return s.first_run_view();
+    }
     let model = s.model();
     let unavailable = format!("{} unavailable", s.settings.hosts[s.active].label);
     let (title, detail, label, intent) = if !model.connected {
         (
             unavailable.as_str(),
-            model.status.clone(),
+            model.status_line(),
             "Retry connection",
             Intent::Retry,
         )
@@ -1360,7 +1433,7 @@ fn empty_in(s: &Workspace, cx: SlotCtx<'_>) -> El {
             .px(12.)
             .gap(12.)
             .items_center()
-            .children(s.logo.is_some().then(|| super::widgets::app_logo(s, 44.)))
+            .child(super::widgets::app_logo(s, 44.))
             .child(
                 text(title)
                     .key("empty-title")
@@ -1529,6 +1602,7 @@ pub fn area(s: &Workspace, px: f32, toasts: &mut Option<Toasts>) -> El {
     let m = Metrics { px, ..s.metrics() };
     let area = el()
         .key("panes")
+        .motion(chrome_motion())
         .grow(1.)
         .h_full()
         .min_w(0.)
@@ -1811,7 +1885,13 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32, m: &Metr
     let (tabs, tab_minimum) = super::tab_rail::slot_tabs(s, cx, id);
     let reconnecting = !cx.model.connected && width >= 202.;
     let extra = if reconnecting {
-        rune::text::measure("Reconnecting", &[], medium(11.5), None).0 + 3.
+        rune::text::measure(
+            offline_word(cx.model, "Reconnecting"),
+            &[],
+            medium(11.5),
+            None,
+        )
+        .0 + 3.
     } else if merged.is_some() {
         // Three pane actions and the divider precede the slot controls.
         pane_header::action_width(3)
@@ -2012,7 +2092,7 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32, m: &Metr
     };
     let header = header
         .children(reconnecting.then(|| {
-            text("Reconnecting")
+            text(offline_word(cx.model, "Reconnecting"))
                 .font(medium(11.5))
                 .color(rgb(p.warning_on_chip))
         }))
@@ -2100,7 +2180,7 @@ fn slot_area(
                     .motion(STILL),
             );
         }
-        let (card, span) = pane_card(
+        let (card, span, ring) = pane_card(
             s,
             cx,
             current,
@@ -2113,6 +2193,13 @@ fn slot_area(
             pane_focus::fades(fading, cx, current, &placement.block),
             toasts,
         );
+        // Restoring a left or upper pane reveals its neighbours underneath it.
+        // Leave the split handles and floating layers above all the tiles.
+        let card = if !is_focus && !layers::floating(&current.layers[placement.layer_index]) {
+            card.paint_order(-1)
+        } else {
+            card
+        };
         if let Some([start, end]) = span {
             controls.push((
                 placement.block.clone(),
@@ -2130,7 +2217,7 @@ fn slot_area(
         } else {
             card
         };
-        if cx.focused
+        let card = if cx.focused
             && matches!(&s.rearrange.cue, Some(drag::Cue::Swap(block)) if block == &placement.block)
         {
             let radius = if card_bleed
@@ -2153,7 +2240,8 @@ fn slot_area(
             )
         } else {
             card
-        }
+        };
+        (card, ring)
     };
 
     let emit_divider = |divider: &layout::Divider, controls: &[(String, [f32; 3])]| {
@@ -2185,10 +2273,11 @@ fn slot_area(
         };
         let d = divider.clone();
         let handle = divider_handle(
-            // Follow the pane cards so the resize band stays on the seam during reflow.
+            // Keep the resize band on the live seam.
             handle
                 .key(format!("divider:{}", divider.key()))
-                .motion(SNAPPY),
+                .motion(chrome_motion())
+                .transition(no_presence()),
             horizontal,
             dragging,
             flat,
@@ -2307,14 +2396,15 @@ fn slot_area(
     let mut controls = Vec::new();
     if layout::full_window_zoom(current).is_some() {
         for placement in &panes {
-            area = add(
-                area,
-                emit_card(placement, &mut controls),
-                layers::floating(&current.layers[placement.layer_index]),
-            );
+            let floating = layers::floating(&current.layers[placement.layer_index]);
+            let (card, ring) = emit_card(placement, &mut controls);
+            for e in std::iter::once(card).chain(ring) {
+                area = add(area, e, floating);
+            }
         }
     } else {
         // Emit layer by layer back to front: that layer's cards, then its own split dividers,
+        // then its cards' rings, so no divider line covers one,
         // then (for floating layers on API >= 13 drawn at their bounds) its outer resize grips.
         // A tiled divider behind a floating card never steals pointer input through the card.
         for (layer_index, layer) in current.layers.iter().enumerate() {
@@ -2322,12 +2412,11 @@ fn slot_area(
                 continue;
             }
             controls.clear();
+            let mut rings = Vec::new();
             for placement in panes.iter().filter(|p| p.layer_index == layer_index) {
-                area = add(
-                    area,
-                    emit_card(placement, &mut controls),
-                    layers::floating(&current.layers[placement.layer_index]),
-                );
+                let (card, ring) = emit_card(placement, &mut controls);
+                area = add(area, card, layers::floating(layer));
+                rings.extend(ring);
             }
             for divider in dividers.iter().filter(|d| d.layer_index == layer_index) {
                 area = add(
@@ -2335,6 +2424,9 @@ fn slot_area(
                     emit_divider(divider, &controls),
                     layers::floating(layer),
                 );
+            }
+            for ring in rings {
+                area = add(area, ring, layers::floating(layer));
             }
             if cx.focused && !bleed && layers::floating(layer) {
                 for grip in floating_drag::grips(s, layer) {

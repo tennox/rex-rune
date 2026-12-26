@@ -810,14 +810,16 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                     keys: &entry.keys,
                     height,
                     // The Add host list marks an added machine with its chip instead. The host
-                    // filter's two choices keep the check column; its host rows use a
+                    // filter's options keep the check column; its host rows use a
                     // checkbox of their own, so their column would only shift them.
                     check: if entry.footer {
                         None
                     } else if host_filter {
                         matches!(
                             entry.action,
-                            Intent::HostFilterAll | Intent::HostFilterOnline
+                            Intent::HostFilterAll
+                                | Intent::HostFilterOnline
+                                | Intent::SidebarFilter(_)
                         )
                         .then_some(entry.current)
                     } else {
@@ -1145,7 +1147,12 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
     }
     if let Some(ports) = &ports {
         surface = surface
-            .children(ports.remote.as_deref().map(super::ports::coverage_line))
+            .children(
+                ports
+                    .remote
+                    .as_deref()
+                    .map(|label| super::ports::remote_line(s, label)),
+            )
             .children(ports.partial.then(super::ports::partial_line))
             .children(ports.limits.map(super::ports::coverage_line))
             .child(hairline().key("ports-preamble-rule"));
@@ -1177,7 +1184,13 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
             .child(footer.px(0.).py(0.));
     }
     if let Some(ports) = &ports {
-        surface = surface.child(super::ports::ports_footer(ports));
+        let selected = panel.row.as_ref().and_then(|(_, id)| {
+            entries
+                .iter()
+                .find(|e| e.id.as_deref() == Some(id))
+                .and_then(|e| e.port.as_ref())
+        });
+        surface = surface.child(super::ports::ports_footer(ports, selected));
     }
     if let Some(resume) = &resume {
         surface = surface

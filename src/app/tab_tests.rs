@@ -253,6 +253,124 @@ fn a_menu_closed_by_focus_loss_leaves_the_keyboard_in_the_find_bar() {
     assert!(requests(&host).is_empty());
 }
 
+/// #375: a menu opened by right-clicking a tab, a session row, a host row or a pane leaves the
+/// keyboard in the find bar. It is on top, so the first Escape closes it and the find bar keeps
+/// its text and the keyboard; only the next Escape closes the find bar.
+#[test]
+fn escape_closes_a_right_click_menu_before_the_find_bar() {
+    let (mut ws, host) = three_tabs("a");
+    ws.sidebar.toggle();
+    let (sender, pty) = flume::unbounded();
+    super::pane_verb_tests::framed_terminal(&mut ws, "block:a", &sender, b"$ ");
+    let mut rt = runtime(ws);
+    rt.window_focus(true);
+    rt.frame(1. / 60.);
+    let key = rt.state.term_key("block:a");
+    let query = |rt: &Runtime<Workspace>| {
+        rt.state.terminals[&key]
+            .search
+            .as_ref()
+            .map(|field| field.text.clone())
+    };
+    ctrl_shift(&mut rt, 'f');
+    for c in ["n", "e"] {
+        press(&mut rt, Key::Text(c.into()));
+    }
+    let field = focused(&rt).expect("the find field");
+    assert!(field.contains("search-field:block:a"), "{field}");
+    assert_eq!(query(&rt).as_deref(), Some("ne"));
+    type Is = fn(&PanelKind) -> bool;
+    let menus: [(&str, Is); 4] = [
+        ("tab:b", |k| matches!(k, PanelKind::Window)),
+        ("session:0:s", |k| matches!(k, PanelKind::Session)),
+        ("host:0", |k| matches!(k, PanelKind::Host(0))),
+        ("grid:block:a", |k| matches!(k, PanelKind::Pane)),
+    ];
+    for (target, is) in menus {
+        secondary_click(&mut rt, target);
+        assert!(
+            rt.state.panel.as_ref().is_some_and(|p| is(&p.kind)),
+            "right-clicking {target} opens its menu"
+        );
+        assert!(has(&rt, "menu-surface"), "{target}");
+        assert_eq!(focused(&rt).as_ref(), Some(&field), "{target}");
+
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.panel.is_none(), "Escape closes the {target} menu");
+        assert_eq!(query(&rt).as_deref(), Some("ne"), "{target}");
+        assert!(has(&rt, "search:block:a"), "the find bar stays: {target}");
+        assert_eq!(
+            focused(&rt).as_ref(),
+            Some(&field),
+            "the find bar keeps the keyboard: {target}"
+        );
+    }
+    // Still the find bar's: a letter goes into its field, not to the program.
+    press(&mut rt, Key::Text("w".into()));
+    assert_eq!(query(&rt).as_deref(), Some("new"));
+
+    press(&mut rt, Key::Escape);
+    assert_eq!(query(&rt), None, "the second Escape closes the find bar");
+    assert!(!has(&rt, "search:block:a"));
+    assert_eq!(focused(&rt), None, "the terminal has the keyboard again");
+    assert!(sent_keys(&pty).is_empty(), "no Escape reached the program");
+    assert!(requests(&host).is_empty());
+}
+
+/// #375: a held Escape closes the right-click menu and nothing under it; its repeats do not go
+/// on to close the find bar.
+#[test]
+fn a_held_escape_closes_only_the_right_click_menu() {
+    use rune::{PhysicalInput, PhysicalKeyCode as Code};
+    let (mut ws, host) = three_tabs("a");
+    let (sender, pty) = flume::unbounded();
+    super::pane_verb_tests::framed_terminal(&mut ws, "block:a", &sender, b"$ ");
+    let mut rt = runtime(ws);
+    rt.window_focus(true);
+    rt.frame(1. / 60.);
+    ctrl_shift(&mut rt, 'f');
+    press(&mut rt, Key::Text("n".into()));
+    let field = focused(&rt).expect("the find field");
+    secondary_click(&mut rt, "tab:b");
+    assert!(rt.state.panel.as_ref().is_some_and(|p| p.is_context_menu()));
+    let escape = |rt: &mut Runtime<Workspace>, pressed: bool, repeat: bool| {
+        rt.physical_key_input(
+            PhysicalInput::Key {
+                key: Code::Escape,
+                mods: Mods::default(),
+                pressed,
+                repeat,
+                text: None,
+                consumed_mods: Mods::default(),
+            },
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+            None,
+        );
+        rt.frame(1. / 60.);
+    };
+    escape(&mut rt, true, false);
+    assert!(rt.state.panel.is_none());
+    for _ in 0..3 {
+        escape(&mut rt, true, true);
+    }
+    escape(&mut rt, false, false);
+    assert!(
+        has(&rt, "search:block:a"),
+        "the repeats left the find bar open"
+    );
+    assert_eq!(focused(&rt).as_ref(), Some(&field));
+
+    // A fresh press is a second Escape.
+    escape(&mut rt, true, false);
+    escape(&mut rt, false, false);
+    assert!(!has(&rt, "search:block:a"));
+    assert!(sent_keys(&pty).is_empty());
+    assert!(requests(&host).is_empty());
+}
+
 #[test]
 fn the_tab_menu_groups_its_actions_and_ends_with_close() {
     let (ws, _rx) = three_tabs("a");
@@ -266,6 +384,7 @@ fn the_tab_menu_groups_its_actions_and_ends_with_close() {
         [
             ("Rename tab…", true),
             ("Mute tab", true),
+            ("Copy tab link", true),
             ("Move left", true),
             ("Move right", true),
             ("New tab", true),
@@ -277,9 +396,12 @@ fn the_tab_menu_groups_its_actions_and_ends_with_close() {
     // A hairline starts each group, and the rows that end tabs are the last one, in DANGER.
     let entries = rt.state.entries();
     let sections: Vec<u8> = entries.iter().map(|e| e.section).collect();
-    assert_eq!(sections, [0, 0, 1, 1, 2, 3, 3]);
+    assert_eq!(sections, [0, 0, 0, 1, 1, 2, 3, 3]);
     let danger: Vec<bool> = entries.iter().map(|e| e.danger).collect();
-    assert_eq!(danger, [false, false, false, false, false, true, true]);
+    assert_eq!(
+        danger,
+        [false, false, false, false, false, false, true, true]
+    );
     let lines = rt
         .elements()
         .iter()
@@ -291,9 +413,9 @@ fn the_tab_menu_groups_its_actions_and_ends_with_close() {
         "the tab the menu acts on is outlined"
     );
     let details: Vec<String> = rt.state.entries().into_iter().map(|e| e.detail).collect();
-    assert_eq!(details[2], "Ctrl Shift PageUp", "{details:?}");
-    assert_eq!(details[3], "Ctrl Shift PageDown");
-    assert_eq!(details[4], "Ctrl Shift T");
+    assert_eq!(details[3], "Ctrl Shift PageUp", "{details:?}");
+    assert_eq!(details[4], "Ctrl Shift PageDown");
+    assert_eq!(details[5], "Ctrl Shift T");
     press(&mut rt, Key::Escape);
     assert!(rt.state.panel.is_none());
     assert!(!has(&rt, "tab-target:b"));
@@ -301,13 +423,13 @@ fn the_tab_menu_groups_its_actions_and_ends_with_close() {
     // The ends of the order can't move past them.
     secondary_click(&mut rt, "tab:a");
     let rows = labels(&rt.state);
-    assert_eq!(rows[2], ("Move left".to_owned(), false));
-    assert_eq!(rows[3], ("Move right".to_owned(), true));
+    assert_eq!(rows[3], ("Move left".to_owned(), false));
+    assert_eq!(rows[4], ("Move right".to_owned(), true));
     press(&mut rt, Key::Escape);
     secondary_click(&mut rt, "tab:c");
     let rows = labels(&rt.state);
-    assert_eq!(rows[2], ("Move left".to_owned(), true));
-    assert_eq!(rows[3], ("Move right".to_owned(), false));
+    assert_eq!(rows[3], ("Move left".to_owned(), true));
+    assert_eq!(rows[4], ("Move right".to_owned(), false));
     press(&mut rt, Key::Escape);
 
     // A lone tab has nowhere to go and no others to close.
@@ -334,7 +456,7 @@ fn the_tab_menu_groups_its_actions_and_ends_with_close() {
     );
     press(&mut rt, Key::Escape);
 
-    // Offline, only Mute is left: it is this client's alone.
+    // Offline, only Mute and Copy tab link are left: they are this client's alone.
     rt.update(|s, _| s.hosts[0].model.connected = false);
     for _ in 0..4 {
         rt.frame(1. / 60.);
@@ -347,7 +469,7 @@ fn the_tab_menu_groups_its_actions_and_ends_with_close() {
             .filter(|(_, enabled)| *enabled)
             .map(|(label, _)| label)
             .collect::<Vec<_>>(),
-        ["Mute tab"]
+        ["Mute tab", "Copy tab link"]
     );
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
@@ -927,6 +1049,7 @@ fn sidebar_tab_rows_open_the_same_menu_for_their_own_session() {
         [
             ("Rename tab…", true),
             ("Mute tab", true),
+            ("Copy tab link", true),
             ("Move up", true),
             ("Move down", false),
             ("New tab", true),
@@ -1359,4 +1482,223 @@ fn muted_background_tab_survives_sync_and_relaunch_and_prunes_when_closed_or_end
             .muted_tabs
             .is_empty()
     );
+}
+
+#[test]
+fn new_tab_cwd_setting_controls_tabs_while_splits_keep_inheriting() {
+    use rex_rune::settings::terminal::NewTabCwd;
+
+    let raw_requests = |rx: &flume::Receiver<HostCommand>| -> Vec<(String, String, Option<String>, serde_json::Value)> {
+        rx.try_iter()
+            .filter_map(|c| match c {
+                HostCommand::Request { method, payload } => Some((
+                    method,
+                    payload["session_id"].as_str()?.to_owned(),
+                    None,
+                    payload,
+                )),
+                HostCommand::NewTerminal {
+                    method,
+                    payload,
+                    cwd_from,
+                } => Some((
+                    method,
+                    payload["session_id"].as_str()?.to_owned(),
+                    Some(cwd_from),
+                    payload,
+                )),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Default Inherit mode preserves focused-pane cwd_from across all entry points.
+    let (mut ws, rx) = three_tabs("b");
+    ws.hosts[0].model.sessions.push(session("other"));
+    ws.hosts[0].model.views.insert(
+        "other".into(),
+        serde_json::from_value(json!({
+            "revision": 1,
+            "session_id": "other",
+            "active_window_id": "other-1",
+            "windows": [{
+                "window_id": "other-1",
+                "label": "dev",
+                "focused_block_id": "block:other",
+                "layers": [{"kind": "tiled", "layout": {"block_id": "block:other"}, "blocks": [{"block_id": "block:other"}]}]
+            }]
+        }))
+        .unwrap(),
+    );
+    let other_target = ws.tab_target(0, "other", "other-1").unwrap();
+    let mut rt = runtime(ws);
+    for _ in 0..4 {
+        rt.frame(1. / 60.);
+    }
+
+    rt.update(|s, tx| {
+        assert!(crate::app::actions::run(
+            s,
+            "client.tab.new",
+            &Value::Null,
+            tx
+        ));
+    });
+    let sent = raw_requests(&rx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "session.new_window");
+    assert_eq!(sent[0].2.as_deref(), Some("block:b"));
+    assert!(sent[0].3["layout"]["block"]["options"].get("cwd").is_none());
+
+    click(&mut rt, "new-tab");
+    let sent = raw_requests(&rx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "session.new_window");
+    assert_eq!(sent[0].2.as_deref(), Some("block:b"));
+
+    // 2. Home mode omits cwd and cwd_from for client.tab.new, toolbar +, and other-session New tab,
+    //    while pane splits still inherit cwd_from.
+    rt.update(|s, tx| {
+        s.settings.terminal.new_tab_cwd = NewTabCwd::Home;
+        assert!(crate::app::actions::run(
+            s,
+            "client.tab.new",
+            &Value::Null,
+            tx
+        ));
+    });
+    let sent = raw_requests(&rx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "session.new_window");
+    assert_eq!(sent[0].2, None, "Home mode does not query source block");
+    assert!(
+        sent[0].3["layout"]["block"].get("options").is_none()
+            || sent[0].3["layout"]["block"]["options"].get("cwd").is_none()
+    );
+
+    click(&mut rt, "new-tab");
+    let sent = raw_requests(&rx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "session.new_window");
+    assert_eq!(sent[0].2, None, "toolbar + follows Home mode");
+    assert!(
+        sent[0].3["layout"]["block"].get("options").is_none()
+            || sent[0].3["layout"]["block"]["options"].get("cwd").is_none()
+    );
+
+    rt.update(|s, tx| {
+        s.perform(Intent::Window(other_target.clone(), TabAction::New), tx);
+    });
+    let sent = raw_requests(&rx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (sent[0].0.as_str(), sent[0].1.as_str()),
+        ("session.new_window", "other")
+    );
+    assert_eq!(sent[0].2, None, "sidebar tab menu follows Home mode");
+
+    rt.update(|s, tx| {
+        s.perform(Intent::Split(crate::app::splits::SplitWay::Right), tx);
+    });
+    let sent = raw_requests(&rx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "session.new_split");
+    assert_eq!(
+        sent[0].2.as_deref(),
+        Some("block:b"),
+        "splits keep inheriting cwd"
+    );
+
+    // 3. Custom mode sets layout.block.options.cwd for new tabs, handles blank/whitespace safely,
+    //    and leaves splits inheriting.
+    rt.update(|s, tx| {
+        s.settings.terminal.new_tab_cwd = NewTabCwd::Custom;
+        s.settings.terminal.new_tab_cwd_path = "  /srv/project  ".into();
+        assert!(crate::app::actions::run(
+            s,
+            "client.tab.new",
+            &Value::Null,
+            tx
+        ));
+    });
+    let sent = raw_requests(&rx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "session.new_window");
+    assert_eq!(sent[0].2, None);
+    assert_eq!(
+        sent[0].3["layout"]["block"]["options"]["cwd"],
+        "/srv/project"
+    );
+
+    click(&mut rt, "new-tab");
+    let sent = raw_requests(&rx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].3["layout"]["block"]["options"]["cwd"],
+        "/srv/project"
+    );
+
+    rt.update(|s, tx| {
+        s.perform(Intent::Window(other_target.clone(), TabAction::New), tx);
+    });
+    let sent = raw_requests(&rx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1, "other");
+    assert_eq!(
+        sent[0].3["layout"]["block"]["options"]["cwd"],
+        "/srv/project"
+    );
+
+    // Empty / whitespace custom path omits cwd cleanly (no broken payload).
+    rt.update(|s, tx| {
+        s.settings.terminal.new_tab_cwd_path = "   ".into();
+        assert!(crate::app::actions::run(
+            s,
+            "client.tab.new",
+            &Value::Null,
+            tx
+        ));
+    });
+    let sent = raw_requests(&rx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "session.new_window");
+    assert_eq!(sent[0].2, None);
+    assert!(
+        sent[0].3["layout"]["block"].get("options").is_none()
+            || sent[0].3["layout"]["block"]["options"].get("cwd").is_none()
+    );
+
+    rt.update(|s, tx| {
+        s.perform(Intent::Split(crate::app::splits::SplitWay::Down), tx);
+    });
+    let sent = raw_requests(&rx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "session.new_split");
+    assert_eq!(
+        sent[0].2.as_deref(),
+        Some("block:b"),
+        "splits ignore Custom tab cwd"
+    );
+
+    // 4. Optional cwd arg on client.tab.new overrides every setting mode.
+    for mode in [NewTabCwd::Inherit, NewTabCwd::Home, NewTabCwd::Custom] {
+        rt.update(|s, tx| {
+            s.settings.terminal.new_tab_cwd = mode;
+            s.settings.terminal.new_tab_cwd_path = "/srv/configured".into();
+            assert!(crate::app::actions::run(
+                s,
+                "client.tab.new",
+                &json!({"cwd": "/opt/override"}),
+                tx
+            ));
+        });
+        let sent = raw_requests(&rx);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "session.new_window");
+        assert_eq!(sent[0].2, None);
+        assert_eq!(
+            sent[0].3["layout"]["block"]["options"]["cwd"],
+            "/opt/override"
+        );
+    }
 }

@@ -256,6 +256,16 @@ without default features.
   At `b6370e54`, [#7328](https://github.com/anomalyco/rune/pull/7328) reads
   `live_only` before merging a handler's `Tx` and strips its motion; the
   snapshot's initializer and field are unchanged.
+- **Whole frames on discrete GPUs
+  ([#494](https://github.com/shuv1337/rex-rune/issues/494)):**
+  `src/render/gpu_loss/gpu.rs` reports a discrete GPU as an adapter that draws
+  whole frames, as `RUNE_WHOLE_FRAMES=1` does for every adapter. Working out
+  what changed takes longer there than drawing it, most of all while a divider
+  moves. Integrated and software adapters keep Rune's own policy. Upstream
+  [#10186](https://github.com/anomalyco/rune/pull/10186) turns partial damage
+  off for the same adapters; drop this patch with a Rune bump that has it.
+  Six `embed_damage_*` tests under the `embed_frame` filter above expect
+  partial redraws, so with this patch they fail on a discrete GPU.
 - **Presentation override:** upstream [#2681](https://github.com/anomalyco/rune/pull/2681)
   chooses Mailbox when a frame-callback-paced Wayland surface advertises it,
   including paced overlays, and AutoVsync otherwise by default. Rune's
@@ -395,6 +405,81 @@ without default features.
   are unchanged at `b6370e54`.
   Bare-region window menus no longer need a patch: X11 opens on release when
   the WM supports the menu, Wayland on press while the compositor serial is valid.
+- **Screen reader watcher without a socket leak
+  ([#439](https://github.com/shuv1337/rex-rune/issues/439)):** `src/a11y/unix.rs`.
+  A `Get("org.a11y.Status", "ScreenReaderEnabled")` answered with
+  `org.freedesktop.DBus.Error.InvalidArgs` or `UnknownProperty` (KDE Plasma's
+  `org.a11y.Bus` has no such property) now means no screen reader, on the first read
+  and on a refresh after an invalidation, and the watcher keeps its connection and
+  its `PropertiesChanged` stream. Any other error, a timeout or a lost bus still
+  reconnects with the same backoff. Each connection now runs on an executor the
+  watcher ticks itself (`internal_executor(false)`): zbus 5.19 queues a `RemoveMatch`
+  task holding a clone of the connection when a signal stream or proxy drops, and
+  its own executor thread exits once it has no task left, so a task queued after
+  the socket reader stopped never ran and its clone kept the socket open for good.
+  `release` drops the stream and proxy, closes the connection and ticks until every
+  reference is gone and no task is left. Tests: `src/a11y/unix_tests.rs` (error
+  classification) and `src/a11y/unix_bus_tests.rs` (a private `dbus-daemon` with a
+  stand-in `org.a11y.Bus`, skipped without `dbus-daemon`; one test counts the
+  process's sockets across 28 connections, after one more to warm up, in a child
+  test process). Upstream
+  replaced zbus with its own D-Bus crate in
+  [#8105](https://github.com/anomalyco/rune/pull/8105); on a bump past it, drop the
+  executor part and check that the missing-property reading is still there.
+- **A window GPU recovery gave up finishes
+  ([#440](https://github.com/shuv1337/rex-rune/issues/440)):** when recovery gives
+  up a window's surface (`Host::give_up_surface` in
+  `src/window/host/create/surface.rs`), a window without `keep_running` now finishes
+  as its close would (`give_up_core` and `Host::finish_given_up` in
+  `src/window/host/lifecycle/close.rs`: `on_close` once, the handle closed with the
+  reason, `Life::Finished`) instead of staying hidden in a process with no window.
+  `keep_running` windows stay hidden with `window_error` as before, and with another
+  window open only the given-up one goes. When no window keeping the loop is left
+  after a give-up (`gpu_failure_ending` in `src/window/app_events/exit.rs`, read in
+  `src/window/startup/cleanup.rs`), Rune logs the reason, the quit runs as usual and
+  the process ends with status 1: `quit::fail_exit` and `exit_code` in
+  `src/quit/process.rs` for a fast exit, and the run's error for an orderly one
+  (`src/window/event_loop.rs`). `Host::gave_up` (`src/window/host.rs`,
+  `host/init.rs`, `host/any_host.rs`, `AnyHost::gave_up` in `src/window/wake.rs`)
+  and `Windows::gpu_failure` (`src/window/startup.rs`) carry it. A give-up while a
+  quit is already under way leaves that quit's status alone. `turn_ends` paints, so a
+  window can be given up there: `Windows::finish_event_loop_turn`
+  (`src/window/handler/lifecycle.rs`) checks for cleanup again after it
+  (`turn_needs_cleanup`, `hosts_need_turn_cleanup`), where upstream checked only for a
+  pending focus request, so the loop never sleeps with no window left. A finishing
+  window ends its Wayland drags (`wayland_drop_closed`) before its native window goes.
+  Tests: `src/window/host/lifecycle/close_tests.rs`,
+  `src/window/app_events_tests.rs` and `src/window/handler_tests.rs`.
+- **A client-side window shadow on Wayland (#490):** Rune's own-frame and borderless
+  windows have no shadow on a compositor that leaves decorations to its clients (Mutter,
+  which has no `zxdg_decoration_manager_v1`); only winit's `sctk-adwaita` frame, which Rex
+  leaves out, brings one. `WindowOptions::wayland_csd_shadow(bool)` (off by default, kept in
+  `WindowOptionsExtra`) draws one in four synchronized `wl_subsurface`s below the window and
+  wholly outside it (`src/platform/wayland/csd_shadow.rs` and `csd_shadow/`): `policy.rs` is
+  the state machine, `raster.rs` paints the shadow with the CPU painter's own shader
+  arithmetic (`src/render/cpu_boot/window_shadow.rs`, so it needs `cpu-boot`), and `wire.rs`
+  sends it. `src/window/host/csd_shadow.rs` syncs it before each present
+  (`host/render/submit.rs`, `linux/cpu_frame.rs`), so it changes with the window's own
+  commit, and at a turn's end (`host/any_host/turn.rs`), when only the shadow changed, asks
+  for a frame, or commits the surface itself for a window the CPU draws. While the
+  compositor holds every shadow buffer both try again a frame later. The gate is the registry, not `Cx::decoration_mode()`, which reads
+  `Client` for every borderless window; `RUNE_WAYLAND_CSD_SHADOW=0|1` overrides it.
+  `Cx::set_window_corner_radius(radius, continuous)` gives the outline, carried in
+  `TitlebarSet` and read back with `Runtime::window_corner_radius()`. The globals and
+  `Dispatch` impls are in `src/platform/layer_shell/globals/`, the shadow is dropped before
+  the window in `src/window/surface/win.rs`, and `icon::shm::create_shm_fd` became
+  `pub(crate)`. Tests: `csd_shadow` (policy, pixels at 1x, 1.25x, 1.5x and 2x, and requests
+  against a compositor in the test process). Remove the patch once Rune draws a shadow for a
+  borderless or own-frame Wayland window itself and lets the app give its corner radius.
+
+To run the tests for these patches, copy `src/` over an upstream checkout at
+`b6370e54` and run, from it, `cargo test --profile test-quick -p rune --lib
+--no-default-features` with the features Rex names in its `Cargo.toml`, filtered to
+`a11y::unix`, `window::host::create::surface`, `window::gpu_surface`,
+`window::app_events`, `window::state::life`, `window::quit_cleanup`,
+`window::host::lifecycle::close`, `window::handler`, `window::event_loop`,
+`window::host::gpu_loss`, `window::host::park_gpu`, `quit::`, `csd_shadow` and
+`window::titlebar`.
 
 ## Retired patches
 

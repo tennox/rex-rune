@@ -293,6 +293,89 @@ fn terminal_control_chords_follow_the_layout_on_every_edge() {
 }
 
 #[test]
+fn activity_sidebar_rejected_shortcut_cannot_repeat_after_focus_changes() {
+    use rexrs::api::client::{Binding, InspectResponseAction};
+    let (mut rt, rx, id) = super::activity_sidebar_tests::select_split();
+    server_map(
+        &mut rt.state,
+        vec![Binding::new(["ctrl+j"], "clear_screen")],
+        vec![
+            InspectResponseAction::new("clear_screen")
+                .kind("lua")
+                .repeats(true),
+        ],
+    );
+    let event = ctrl(Key::Command('j'));
+    key(&mut rt, Code::KeyJ, event.clone(), true, false);
+    rt.update(|s, _| {
+        let m = &mut s.hosts[0].model;
+        m.navigation_result = Some((id, true));
+        m.views.get_mut("s").unwrap().windows[0].focused_block_id = Some("split".into());
+        s.observe_navigation();
+        assert_eq!(s.focused_block().as_deref(), Some("split"));
+    });
+    key(&mut rt, Code::KeyJ, event.clone(), true, true);
+    key(&mut rt, Code::KeyJ, event.clone(), false, false);
+    assert!(
+        !rx.try_iter()
+            .any(|c| matches!(c, HostCommand::Action { .. }))
+    );
+    key(&mut rt, Code::KeyJ, event, true, false);
+    assert!(
+        rx.try_iter()
+            .any(|c| matches!(c, HostCommand::Action { .. }))
+    );
+}
+
+#[test]
+fn activity_sidebar_waits_for_pane_focus_before_sending_configured_actions() {
+    use rexrs::api::client::{Binding, InspectResponseAction};
+    let (mut rt, rx, id) = super::activity_sidebar_tests::select_split();
+    server_map(
+        &mut rt.state,
+        vec![Binding::new(["ctrl+j"], "clear_screen")],
+        vec![InspectResponseAction::new("clear_screen").kind("lua")],
+    );
+    let mut focus_id = None;
+    for step in 0..4 {
+        rt.update(|s, tx| {
+            let m = &mut s.hosts[0].model;
+            if step == 1 {
+                m.navigation_result = Some((id, true));
+            } else if step == 2 {
+                m.views.get_mut("s").unwrap().windows[0].focused_block_id = Some("split".into());
+            } else if step == 3 {
+                m.pane_focus_result = Some((focus_id.expect("worker received pane focus"), true));
+            }
+            s.observe_navigation();
+            crate::app::commands::Run::ServerAction("clear_screen".into()).run(s, tx);
+        });
+        for down in [true, false] {
+            key(&mut rt, Code::KeyJ, ctrl(Key::Command('j')), down, false);
+        }
+        let actions = rx
+            .try_iter()
+            .filter_map(|c| match c {
+                HostCommand::Action { request, .. } => Some(request.block_id),
+                HostCommand::FocusActivityPane(focus) => {
+                    assert!(focus_id.replace(focus.id).is_none());
+                    None
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if step < 3 {
+            assert!(
+                actions.is_empty(),
+                "sent while awaiting focus at step {step}: {actions:?}"
+            );
+        } else {
+            assert_eq!(actions, [Some("split".into()), Some("split".into())]);
+        }
+    }
+}
+
+#[test]
 fn result_actions_are_classified_and_absent_args_are_omitted() {
     use rexrs::api::client::{Binding, InspectResponseAction};
     let (mut ws, rx) = tabbed_workspace("single");
@@ -1741,4 +1824,65 @@ fn recording_a_higher_layout_level_spells_its_own_character_284() {
             .join(">")
     };
     assert_eq!(spells(&rt), "ctrl+space>[");
+}
+
+#[test]
+fn new_tab_keybinding_cwd_override_dispatches_and_rejects_blank_cwd() {
+    let (mut ws, rx) = tabbed_workspace("single");
+    ws.settings.terminal.new_tab_cwd = rex_rune::settings::terminal::NewTabCwd::Home;
+    overrides(
+        &mut ws,
+        json!([
+            {"keys": "ctrl+alt+t", "action": "client.tab.new", "args": {"cwd": "/opt/bound"}},
+            {"keys": "ctrl+alt+b", "action": "client.tab.new", "args": {"cwd": "   "}}
+        ]),
+    );
+    assert!(
+        ws.local_keymap
+            .diagnostics
+            .iter()
+            .any(|d| d.action.as_deref() == Some("client.tab.new")
+                && d.message.contains("invalid arguments")),
+        "blank cwd arg reports a keymap diagnostic"
+    );
+
+    let mut rt = runtime(ws);
+    key(
+        &mut rt,
+        Code::KeyT,
+        KeyEvent {
+            key: Key::Command('t'),
+            mods: Mods {
+                ctrl: true,
+                alt: true,
+                ..Mods::default()
+            },
+        },
+        true,
+        false,
+    );
+    let sent: Vec<_> = rx.try_iter().collect();
+    assert!(matches!(
+        &sent[..],
+        [HostCommand::Request { method, payload }]
+            if method == "session.new_window"
+                && payload["layout"]["block"]["options"]["cwd"] == "/opt/bound"
+    ));
+
+    // Invalid blank-cwd binding does not fire.
+    key(
+        &mut rt,
+        Code::KeyB,
+        KeyEvent {
+            key: Key::Command('b'),
+            mods: Mods {
+                ctrl: true,
+                alt: true,
+                ..Mods::default()
+            },
+        },
+        true,
+        false,
+    );
+    assert!(rx.try_iter().next().is_none());
 }

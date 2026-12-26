@@ -18,12 +18,20 @@ impl Workspace {
         selection::AVAILABLE && self.settings.terminal.primary_selection
     }
 
+    /// Whether Shift+middle-click pastes the primary selection over a program that tracks the
+    /// mouse, which otherwise gets nothing from it.
+    pub fn shift_middle_click_paste(&self) -> bool {
+        self.primary_selection() && self.settings.terminal.shift_middle_click_paste
+    }
+
     /// A pane's worker has a new frame. With it may come the text of a selection the
     /// pointer just finished.
     pub fn terminal_woke(&mut self, key: &(HostId, String), tx: &mut Tx) {
         self.refresh_terminal(key);
+        self.reconcile_clipboard_read(tx);
         self.deliver_copy_yank(key, tx);
         self.copy_selected(key, tx);
+        self.handle_clipboard_read(key, tx);
     }
 
     fn deliver_copy_yank(&mut self, key: &(HostId, String), tx: &mut Tx) {
@@ -62,18 +70,25 @@ impl Workspace {
         }
     }
 
-    /// A middle-click on `block`: paste the primary selection there, if the setting is on.
-    /// The program keeps the click only while the setting is off. The read answers later and
-    /// reaches the pane only if it is still a pane of the session on screen and no dialog has
-    /// opened since.
-    pub fn paste_primary(&mut self, block: &str) {
-        if !self.primary_selection() || self.in_copy_mode() {
+    /// A middle-click on `block` that goes to no program: paste the primary selection there,
+    /// if the setting is on. A program that tracks the mouse is pasted into only when
+    /// `over_tracking`. The read answers later and reaches the pane only if it is still a
+    /// pane of the session on screen and no dialog has opened since.
+    pub fn paste_primary(&mut self, block: &str, over_tracking: bool) {
+        if !self.primary_selection() || self.in_copy_mode() || self.input_waits_for_pane() {
             return;
         }
         let asked = self.term_key(block);
-        if !self.terminals.get(&asked).is_some_and(|t| t.status().live) {
+        let shift_pastes = over_tracking && self.shift_middle_click_paste();
+        let Some(term) = self
+            .terminals
+            .get(&asked)
+            .filter(|t| t.status().live && (shift_pastes || !t.tracking()))
+        else {
             return;
-        }
+        };
+        let original = std::sync::Arc::downgrade(&term.connection.model);
+        let epoch = self.model().connection_epoch;
         let session = self.model().selected.clone();
         let arrived = move |s: &mut Workspace, text: Result<String, String>| {
             let text = match text {
@@ -81,19 +96,27 @@ impl Workspace {
                 Err(error) => return s.primary_unavailable(error),
             };
             let still = s.hosts[s.active].id == asked.0
+                && s.model().connection_epoch == epoch
                 && s.model().selected == session
+                && s.terminals.get(&asked).is_some_and(|term| {
+                    original.ptr_eq(&std::sync::Arc::downgrade(&term.connection.model))
+                        && term.status().live
+                })
                 && s.target(&asked.1).is_some_and(|t| s.target_exists(&t));
             if !still
                 || !s.window_focused
                 || s.panel.is_some()
                 || s.in_copy_mode()
+                || s.navigation.awaiting_pane()
                 || !s.primary_selection()
                 || text.is_empty()
             {
                 return;
             }
+            let shift_pastes = over_tracking && s.shift_middle_click_paste();
             if let Some(term) = s.terminals.get_mut(&asked)
                 && term.status().live
+                && (shift_pastes || !term.tracking())
                 && term.try_send(Command::Paste(text))
             {
                 s.typed_into_terminal();

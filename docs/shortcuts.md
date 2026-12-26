@@ -27,7 +27,7 @@ program so it can handle its own selection.
 | Ctrl Shift N / T | New session on the active host / new tab | `session.new` / `client.tab.new` |
 | Ctrl Shift D / Ctrl Alt D | Split right / down (left, up and best fit have no default key) | `pane.split`, `{"direction":"right"}` / `{"direction":"down"}` |
 | Ctrl Tab / Ctrl Shift Tab | Next / previous tab across connected hosts and sessions, in sidebar order (wraps) | `client.tab.next_global` / `client.tab.previous_global` |
-| Ctrl PageUp / PageDown | Previous / next tab within the current session (server-controlled, no wrap) | `client.tab.previous` / `client.tab.next` |
+| Ctrl PageUp / PageDown | Previous / next tab within the current session, selected by this client. Stops at the ends by default; wraps when **Wrap tab navigation** is enabled in Settings → Interface → Sidebar and tabs. | `client.tab.previous` / `client.tab.next` |
 | Ctrl Shift Up / Down | Previous / next shell prompt (OSC 133; viewport only) | `client.prompt.previous` / `client.prompt.next` |
 | Ctrl Shift PageUp / PageDown | Move the current tab left / right in its session's tab order (the server's order, so every client sees it) | `client.tab.move`, `{"direction":"left"}` / `{"direction":"right"}` |
 | Mouse Back / Forward | Revisit tabs, sessions and hosts in navigation history | `client.history.back` / `client.history.forward` |
@@ -212,11 +212,17 @@ uses defaults and appears in Settings → Shortcuts → Problems.
 {
   "shortcuts": [
     {"keys": "ctrl+b>c", "action": "client.tab.new"},
+    {"keys": "ctrl+alt+t", "action": "client.tab.new", "args": {"cwd": "/srv/project"}},
     {"keys": "ctrl+tab", "action": null},
     {"keys": "ctrl+shift+tab", "action": null}
   ]
 }
 ```
+
+`client.tab.new` accepts an optional `{"cwd": "<path>"}` argument (an absolute
+path on the tab's host; Rex Server does not expand `~/…` there) that overrides
+the **New tab working directory** setting in Settings → Terminal → Tabs for that
+binding.
 
 Layers run lowest to highest: **built-in defaults → each server’s Rex config →
 shortcuts.json → recorded shortcuts**. The app sends its defaults, override layers

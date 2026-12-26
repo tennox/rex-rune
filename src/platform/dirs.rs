@@ -7,8 +7,8 @@
 //! | runtime | `$XDG_RUNTIME_DIR/rex-rune`, else `<tmp>/rex-rune-<uid>` | `<tmp>/rex-rune-<uid>` | `<state>/runtime` |
 //! | home | `$HOME` | `$HOME` | `%USERPROFILE%` |
 //!
-//! Settings are `workspace.json` and `shortcuts.json`; state is `update.json` and
-//! `downloads.json`; runtime holds notification coordination and SSH sockets. `<tmp>` on macOS is the
+//! Settings are `workspace.json` and `shortcuts.json`; state is `state.json` (the window
+//! state, see `settings::state`), `update.json` and `downloads.json`; runtime holds notification coordination and SSH sockets. `<tmp>` on macOS is the
 //! user's own temporary folder, whatever `TMPDIR` says. A relative `XDG_CONFIG_HOME` is
 //! used as it is given and a relative `XDG_STATE_HOME` is ignored, as before these moved
 //! here.
@@ -61,7 +61,15 @@ pub fn themes_dir_for(settings: &std::path::Path) -> PathBuf {
         .map_or_else(themes_dir, |config| config.join("themes"))
 }
 
-/// Where update and download records live.
+/// Per-user desktop entries, icons and the Linux installer receipt.
+pub fn xdg_data_dir() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home().join(".local/share"))
+}
+
+/// Where the window state and the update and download records live.
 pub fn state() -> PathBuf {
     state_base().join(APP)
 }

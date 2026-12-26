@@ -18,6 +18,7 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub mod agent;
+pub(crate) mod forward;
 pub mod hostkey;
 pub mod install;
 pub mod setup;
@@ -503,6 +504,11 @@ fn check_script(socket: &str) -> String {
     format!(
         "if [ -S \"{socket}\" ]; then printf \"sock %s\\n\" \"{socket}\"; else printf \"missing %s\\n\" \"{socket}\"; fi"
     )
+}
+
+/// Whether `endpoint` is reached over SSH, whatever else is wrong with it.
+pub fn is_endpoint(endpoint: &str) -> bool {
+    endpoint.starts_with("ssh://")
 }
 
 /// A running `ssh -L` forward. Dropping it ends the forward.

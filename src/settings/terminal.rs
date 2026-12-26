@@ -221,8 +221,109 @@ impl LocalEcho {
     }
 }
 
-/// The Terminal page's cursor, keyboard and selection settings.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// How an explicit click on a terminal app link is handled on this computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppLinks {
+    AlwaysOpen,
+    NeverOpen,
+    #[default]
+    #[serde(other)]
+    AskFirst,
+}
+
+impl AppLinks {
+    pub const ALL: [Self; 3] = [Self::AskFirst, Self::AlwaysOpen, Self::NeverOpen];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AskFirst => "Ask First",
+            Self::AlwaysOpen => "Always Open",
+            Self::NeverOpen => "Never Open",
+        }
+    }
+}
+
+/// How this client answers OSC 52 clipboard read queries (`ESC ] 52 ; <sel> ; ?`) from
+/// terminal programs. Defaults to Ask. An unknown value falls back to Ask, never Allow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardReadAccess {
+    Allow,
+    Deny,
+    #[default]
+    #[serde(other)]
+    Ask,
+}
+
+impl ClipboardReadAccess {
+    /// In the order the control lists them.
+    pub const ALL: [Self; 3] = [Self::Ask, Self::Allow, Self::Deny];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask",
+            Self::Allow => "Allow",
+            Self::Deny => "Deny",
+        }
+    }
+}
+
+/// Where a new tab's terminal starts when opened without an explicit `cwd` argument. A
+/// value this version doesn't know reads as Inherit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewTabCwd {
+    /// Start in the server user's home directory (`~`).
+    Home,
+    /// Start in [`TerminalConfig::new_tab_cwd_path`].
+    Custom,
+    /// Inherit the focused pane's shell directory on the server (default).
+    #[default]
+    #[serde(other)]
+    Inherit,
+}
+impl NewTabCwd {
+    /// In the order the control lists them.
+    pub const ALL: [NewTabCwd; 3] = [NewTabCwd::Inherit, NewTabCwd::Home, NewTabCwd::Custom];
+    pub fn name(self) -> &'static str {
+        match self {
+            NewTabCwd::Inherit => "Inherit focused pane",
+            NewTabCwd::Home => "Home directory (~)",
+            NewTabCwd::Custom => "Custom directory",
+        }
+    }
+}
+
+/// Sanitize a custom new-tab directory path: reject control characters anywhere in the raw
+/// input before trimming outer spaces, and require a non-empty path.
+pub fn sanitize_new_tab_cwd(path: &str) -> Option<&str> {
+    if path.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = path.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Default terminal scroll speed multiplier.
+pub const DEFAULT_SCROLL_MULTIPLIER: f32 = 1.0;
+/// The slowest and fastest terminal scroll speed multipliers accepted from a file or the UI.
+pub const SCROLL_MULTIPLIER_RANGE: (f32, f32) = (0.25, 5.0);
+/// One step of the Scroll speed control.
+pub const SCROLL_MULTIPLIER_STEP: f32 = 0.25;
+
+/// Clamp a scroll speed multiplier into [`SCROLL_MULTIPLIER_RANGE`]. Non-finite values and
+/// zero or negative values fall back to [`DEFAULT_SCROLL_MULTIPLIER`].
+pub fn normalize_scroll_multiplier(multiplier: f32) -> f32 {
+    if multiplier.is_finite() && multiplier > 0.0 {
+        multiplier.clamp(SCROLL_MULTIPLIER_RANGE.0, SCROLL_MULTIPLIER_RANGE.1)
+    } else {
+        DEFAULT_SCROLL_MULTIPLIER
+    }
+}
+
+/// The Terminal page's cursor, keyboard, scrolling and selection settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
     pub font: super::typography::Typography,
@@ -241,6 +342,8 @@ pub struct TerminalConfig {
     /// Speculative Mosh-style local echo for slow connections (default Off).
     #[serde(default, skip_serializing_if = "is_default")]
     pub local_echo: LocalEcho,
+    #[serde(skip_serializing_if = "is_default")]
+    pub links_open_apps: AppLinks,
     /// Offer and remember paths used by the local path browser.
     #[serde(skip_serializing_if = "is_true")]
     pub show_recent_paths: bool,
@@ -249,6 +352,10 @@ pub struct TerminalConfig {
     /// Text selected with the pointer also becomes the desktop's primary selection, and a
     /// middle-click pastes that selection unless the program is tracking the mouse.
     pub primary_selection: bool,
+    /// Shift+middle-click pastes the primary selection even while the program tracks the
+    /// mouse. Used only while [`Self::primary_selection`] is on.
+    #[serde(skip_serializing_if = "is_default")]
+    pub shift_middle_click_paste: bool,
     pub selection_foreground: SelectionColor,
     pub selection_background: SelectionColor,
     pub selection_rounded: bool,
@@ -256,6 +363,26 @@ pub struct TerminalConfig {
     /// the theme's background.
     #[serde(default, skip_serializing_if = "is_default")]
     pub keep_program_background: bool,
+    /// Scale applied to terminal mouse-wheel and touchpad scrolling; 1.0 is the default.
+    #[serde(
+        default = "default_scroll_multiplier",
+        skip_serializing_if = "is_default_scroll_multiplier",
+        deserialize_with = "deserialize_scroll_multiplier"
+    )]
+    pub scroll_multiplier: f32,
+    /// Where new tabs start when opened without an explicit `cwd` argument.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub new_tab_cwd: NewTabCwd,
+    /// Custom directory path used when [`Self::new_tab_cwd`] is [`NewTabCwd::Custom`].
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_optional_string"
+    )]
+    pub new_tab_cwd_path: String,
+    /// Whether terminal programs may read the clipboard via OSC 52 queries.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub clipboard_read: ClipboardReadAccess,
 }
 fn is_true(value: &bool) -> bool {
     *value
@@ -265,6 +392,28 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
 }
 fn is_normal_blink(value: &u32) -> bool {
     *value == CursorBlink::NORMAL_MS
+}
+fn default_scroll_multiplier() -> f32 {
+    DEFAULT_SCROLL_MULTIPLIER
+}
+fn is_default_scroll_multiplier(value: &f32) -> bool {
+    *value == DEFAULT_SCROLL_MULTIPLIER
+}
+fn deserialize_optional_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+fn deserialize_scroll_multiplier<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value.as_f64().map_or(DEFAULT_SCROLL_MULTIPLIER, |v| {
+        if !v.is_finite() || v <= 0.0 {
+            DEFAULT_SCROLL_MULTIPLIER
+        } else {
+            v.clamp(
+                f64::from(SCROLL_MULTIPLIER_RANGE.0),
+                f64::from(SCROLL_MULTIPLIER_RANGE.1),
+            ) as f32
+        }
+    }))
 }
 
 impl TerminalConfig {
@@ -279,6 +428,23 @@ impl TerminalConfig {
             CursorBlink::Custom => Some(self.cursor_blink_ms.clamp(least, most)),
         }
     }
+
+    /// The terminal wheel and touchpad scroll speed multiplier, sanitized.
+    pub fn scroll_multiplier(&self) -> f32 {
+        normalize_scroll_multiplier(self.scroll_multiplier)
+    }
+
+    /// The custom starting directory for new tabs when valid and non-empty.
+    pub fn custom_new_tab_cwd(&self) -> Option<&str> {
+        sanitize_new_tab_cwd(&self.new_tab_cwd_path)
+    }
+
+    pub(super) fn normalize(&mut self) {
+        self.scroll_multiplier = self.scroll_multiplier();
+        self.new_tab_cwd_path = sanitize_new_tab_cwd(&self.new_tab_cwd_path)
+            .unwrap_or_default()
+            .to_owned();
+    }
 }
 
 impl Default for TerminalConfig {
@@ -292,13 +458,19 @@ impl Default for TerminalConfig {
             key_sequence_hints: true,
             option_key: OptionKey::default(),
             local_echo: LocalEcho::default(),
+            links_open_apps: AppLinks::default(),
             show_recent_paths: true,
             copy_on_selection: false,
             primary_selection: false,
+            shift_middle_click_paste: false,
             selection_foreground: SelectionColor::default(),
             selection_background: SelectionColor::default(),
             selection_rounded: false,
             keep_program_background: false,
+            scroll_multiplier: DEFAULT_SCROLL_MULTIPLIER,
+            new_tab_cwd: NewTabCwd::default(),
+            new_tab_cwd_path: String::new(),
+            clipboard_read: ClipboardReadAccess::default(),
         }
     }
 }
@@ -392,13 +564,19 @@ mod tests {
                     key_sequence_hints: false,
                     option_key: OptionKey::Alt,
                     local_echo: LocalEcho::Adaptive,
+                    links_open_apps: AppLinks::NeverOpen,
                     show_recent_paths: false,
                     copy_on_selection: true,
                     primary_selection: true,
+                    shift_middle_click_paste: true,
                     selection_foreground: color,
                     selection_background: color,
                     selection_rounded: false,
                     keep_program_background: true,
+                    scroll_multiplier: 1.75,
+                    new_tab_cwd: NewTabCwd::Custom,
+                    new_tab_cwd_path: "/srv/app".into(),
+                    clipboard_read: ClipboardReadAccess::Allow,
                     font: Default::default(),
                 };
                 Settings {
@@ -521,6 +699,37 @@ mod tests {
     }
 
     #[test]
+    fn shift_middle_click_paste_is_off_and_omitted_until_chosen() {
+        let old: Settings =
+            serde_json::from_str(r#"{"terminal": {"primary_selection": true}}"#).unwrap();
+        assert!(!old.terminal.shift_middle_click_paste);
+        let mut saved = serde_json::to_value(&old).unwrap();
+        assert!(saved["terminal"].get("shift_middle_click_paste").is_none());
+
+        saved["terminal"]["shift_middle_click_paste"] = true.into();
+        let on: Settings = serde_json::from_value(saved).unwrap();
+        assert!(on.terminal.shift_middle_click_paste);
+        assert_eq!(
+            serde_json::to_value(&on).unwrap()["terminal"]["shift_middle_click_paste"],
+            true
+        );
+    }
+
+    #[test]
+    fn app_links_ask_for_old_or_unrecognized_settings() {
+        for json in [r#"{}"#, r#"{"links_open_apps":"unknown"}"#] {
+            let config: TerminalConfig = serde_json::from_str(json).unwrap();
+            assert_eq!(config.links_open_apps, AppLinks::AskFirst);
+            assert!(
+                serde_json::to_value(config)
+                    .unwrap()
+                    .get("links_open_apps")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn local_echo_defaults_off_omits_default_and_round_trips() {
         let old: Settings = serde_json::from_str(r#"{"terminal": {}}"#).unwrap();
         assert_eq!(old.terminal.local_echo, LocalEcho::Off);
@@ -594,5 +803,222 @@ mod tests {
             let saved = serde_json::to_value(&terminal).unwrap();
             assert_eq!(saved["cursor_blink_ms"], ms);
         }
+    }
+
+    #[test]
+    fn scroll_multiplier_defaults_to_one_is_omitted_and_sanitizes_files() {
+        let old: Settings = serde_json::from_str(r#"{"terminal": {}}"#).unwrap();
+        assert_eq!(old.terminal.scroll_multiplier, DEFAULT_SCROLL_MULTIPLIER);
+        assert_eq!(old.terminal.scroll_multiplier(), DEFAULT_SCROLL_MULTIPLIER);
+        let saved = serde_json::to_value(&old).unwrap();
+        assert!(
+            saved["terminal"].get("scroll_multiplier").is_none(),
+            "default 1.0 is omitted from serialized JSON"
+        );
+
+        for (value, expected) in [
+            (serde_json::json!(0), 1.0),
+            (serde_json::json!(-2), 1.0),
+            (serde_json::json!(0.05), 0.25),
+            (serde_json::json!(2.5), 2.5),
+            (serde_json::json!(99), 5.0),
+            (serde_json::json!(1e50), 5.0),
+            (serde_json::json!(1e-50), 0.25),
+            (serde_json::json!("fast"), 1.0),
+            (serde_json::json!(null), 1.0),
+            (serde_json::json!(true), 1.0),
+        ] {
+            let parsed: Settings = serde_json::from_value(serde_json::json!({
+                "terminal": { "scroll_multiplier": value }
+            }))
+            .unwrap();
+            assert_eq!(parsed.terminal.scroll_multiplier(), expected, "{value}");
+        }
+
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(normalize_scroll_multiplier(bad), DEFAULT_SCROLL_MULTIPLIER);
+        }
+        assert_eq!(normalize_scroll_multiplier(0.2), SCROLL_MULTIPLIER_RANGE.0);
+        assert_eq!(normalize_scroll_multiplier(7.0), SCROLL_MULTIPLIER_RANGE.1);
+        assert_eq!(normalize_scroll_multiplier(1.5), 1.5);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let mut settings = Settings::default();
+        settings.terminal.scroll_multiplier = 2.25;
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved["terminal"]["scroll_multiplier"], 2.25);
+        settings.save(&path).unwrap();
+        let back = Settings::load(&path).unwrap();
+        assert_eq!(back.terminal.scroll_multiplier, 2.25);
+        assert_eq!(back.terminal.scroll_multiplier(), 2.25);
+
+        // A hand-edited invalid value is sanitized on load.
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        raw["terminal"]["scroll_multiplier"] = serde_json::json!(0);
+        std::fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.terminal.scroll_multiplier, DEFAULT_SCROLL_MULTIPLIER);
+
+        let mut invalid = TerminalConfig {
+            scroll_multiplier: f32::NAN,
+            ..TerminalConfig::default()
+        };
+        assert_eq!(invalid.scroll_multiplier(), DEFAULT_SCROLL_MULTIPLIER);
+        invalid.normalize();
+        assert_eq!(invalid.scroll_multiplier, DEFAULT_SCROLL_MULTIPLIER);
+        let mut clamped = TerminalConfig {
+            scroll_multiplier: 0.05,
+            ..TerminalConfig::default()
+        };
+        clamped.normalize();
+        assert_eq!(clamped.scroll_multiplier, SCROLL_MULTIPLIER_RANGE.0);
+    }
+
+    #[test]
+    fn new_tab_cwd_defaults_to_inherit_omits_defaults_and_sanitizes_custom_paths() {
+        let old: Settings = serde_json::from_str(r#"{"terminal": {}}"#).unwrap();
+        assert_eq!(old.terminal.new_tab_cwd, NewTabCwd::Inherit);
+        assert!(old.terminal.new_tab_cwd_path.is_empty());
+        assert_eq!(old.terminal.custom_new_tab_cwd(), None);
+        let saved = serde_json::to_value(&old).unwrap();
+        assert!(saved["terminal"].get("new_tab_cwd").is_none());
+        assert!(saved["terminal"].get("new_tab_cwd_path").is_none());
+
+        let unknown: Settings = serde_json::from_str(
+            r#"{"terminal": {"new_tab_cwd": "future_mode", "new_tab_cwd_path": null}}"#,
+        )
+        .unwrap();
+        assert_eq!(unknown.terminal.new_tab_cwd, NewTabCwd::Inherit);
+        assert!(unknown.terminal.new_tab_cwd_path.is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        for (mode, wire) in [(NewTabCwd::Home, "home"), (NewTabCwd::Custom, "custom")] {
+            let mut settings = Settings::default();
+            settings.terminal.new_tab_cwd = mode;
+            let saved = serde_json::to_value(&settings).unwrap();
+            assert_eq!(saved["terminal"]["new_tab_cwd"], wire);
+            assert!(saved["terminal"].get("new_tab_cwd_path").is_none());
+            settings.save(&path).unwrap();
+            assert_eq!(Settings::load(&path).unwrap().terminal.new_tab_cwd, mode);
+        }
+
+        let mut custom = Settings::default();
+        custom.terminal.new_tab_cwd = NewTabCwd::Custom;
+        custom.terminal.new_tab_cwd_path = "/srv/work".into();
+        custom.save(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.terminal.new_tab_cwd, NewTabCwd::Custom);
+        assert_eq!(loaded.terminal.new_tab_cwd_path, "/srv/work");
+        assert_eq!(loaded.terminal.custom_new_tab_cwd(), Some("/srv/work"));
+
+        // Switching back to Inherit omits new_tab_cwd while retaining the remembered path.
+        let mut back = loaded;
+        back.terminal.new_tab_cwd = NewTabCwd::Inherit;
+        let saved = serde_json::to_value(&back).unwrap();
+        assert!(saved["terminal"].get("new_tab_cwd").is_none());
+        assert_eq!(saved["terminal"]["new_tab_cwd_path"], "/srv/work");
+
+        // Whitespace and control characters are sanitized on load and lookup; control chars
+        // anywhere (leading, trailing, or internal) are rejected before trimming.
+        for (raw, expected) in [
+            ("", None),
+            ("     ", None),
+            ("  /srv/app  ", Some("/srv/app")),
+            ("\t/srv/app", None),
+            ("/srv/app\n", None),
+            ("/srv/app\r", None),
+            ("/srv/bad\npath", None),
+            ("/srv/bad\tpath", None),
+            ("/srv/bad\0path", None),
+        ] {
+            assert_eq!(sanitize_new_tab_cwd(raw), expected, "{raw:?}");
+        }
+        std::fs::write(
+            &path,
+            r#"{"terminal": {"new_tab_cwd": "custom", "new_tab_cwd_path": "  /srv/trimmed  "}}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.terminal.new_tab_cwd_path, "/srv/trimmed");
+
+        for control in ["\t/srv/app", "/srv/app\n", "/srv/app\r", "/srv/\0app"] {
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&serde_json::json!({
+                    "terminal": { "new_tab_cwd": "custom", "new_tab_cwd_path": control }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let rejected = Settings::load(&path).unwrap();
+            assert!(
+                rejected.terminal.new_tab_cwd_path.is_empty(),
+                "expected control-char path {control:?} to be cleared"
+            );
+        }
+
+        std::fs::write(
+            &path,
+            r#"{"terminal": {"new_tab_cwd": "custom", "new_tab_cwd_path": "   "}}"#,
+        )
+        .unwrap();
+        let blank = Settings::load(&path).unwrap();
+        assert_eq!(blank.terminal.new_tab_cwd, NewTabCwd::Custom);
+        assert!(blank.terminal.new_tab_cwd_path.is_empty());
+        assert_eq!(blank.terminal.custom_new_tab_cwd(), None);
+    }
+
+    #[test]
+    fn clipboard_read_defaults_to_ask_omits_default_and_maps_unknown_to_ask() {
+        let old: Settings = serde_json::from_str(r#"{"terminal": {}}"#).unwrap();
+        assert_eq!(old.terminal.clipboard_read, ClipboardReadAccess::Ask);
+        let saved = serde_json::to_value(&old).unwrap();
+        assert!(
+            saved["terminal"].get("clipboard_read").is_none(),
+            "default Ask is omitted from serialized JSON"
+        );
+
+        for raw in [
+            r#"{"terminal": {"clipboard_read": "always"}}"#,
+            r#"{"terminal": {"clipboard_read": "auto"}}"#,
+            r#"{"terminal": {"clipboard_read": "future_mode"}}"#,
+        ] {
+            let unknown: Settings = serde_json::from_str(raw).unwrap();
+            assert_eq!(
+                unknown.terminal.clipboard_read,
+                ClipboardReadAccess::Ask,
+                "unknown values must fall back to Ask, never Allow: {raw}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        for (choice, wire) in [
+            (ClipboardReadAccess::Allow, "allow"),
+            (ClipboardReadAccess::Deny, "deny"),
+        ] {
+            let mut settings = Settings::default();
+            settings.terminal.clipboard_read = choice;
+            let saved = serde_json::to_value(&settings).unwrap();
+            assert_eq!(saved["terminal"]["clipboard_read"], wire);
+            settings.save(&path).unwrap();
+            assert_eq!(
+                Settings::load(&path).unwrap().terminal.clipboard_read,
+                choice
+            );
+        }
+
+        // Explicit "ask" in JSON round-trips to Ask and omits on save.
+        let explicit_ask: Settings =
+            serde_json::from_str(r#"{"terminal": {"clipboard_read": "ask"}}"#).unwrap();
+        assert_eq!(
+            explicit_ask.terminal.clipboard_read,
+            ClipboardReadAccess::Ask
+        );
+        let saved = serde_json::to_value(&explicit_ask).unwrap();
+        assert!(saved["terminal"].get("clipboard_read").is_none());
     }
 }

@@ -11,7 +11,7 @@ use super::{
 use ghostty_vt::style::Underline;
 use rex_rune::{
     connection::{Command, Connection},
-    links::Link,
+    links::{Link, LinkOptions, Target},
     settings::{
         terminal::{LocalEcho, SelectionColor, TerminalConfig},
         typography::{SpacingUnit, Typography},
@@ -24,7 +24,8 @@ use rex_rune::{
     terminal_theme::{TerminalTheme, is_light},
 };
 use rune::{
-    El, LineCap, Mods, Path, Shape, Span, TextEdit, TextStyle, canvas, el, memo, rich, text,
+    El, GesturePhase, LineCap, Mods, Path, Shape, Span, TextEdit, TextStyle, WheelEvent, canvas,
+    el, memo, rich, text,
 };
 use serde_json::json;
 use std::{
@@ -47,6 +48,33 @@ mod typography_tests;
 /// The radius of the selection's outer corners, when they are rounded.
 const SELECTION_RADIUS: f32 = 3.;
 
+/// An in-flight size-ownership claim for a pane, scoped to one host connection epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingClaim {
+    pub epoch: u64,
+    pub sent: Instant,
+    pub answered: bool,
+}
+
+/// Where a pane's wheel input goes; fractional wheel remainders never cross these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollTarget {
+    CopyMode,
+    Program,
+    Local,
+}
+
+/// A middle press this client keeps for a paste of the primary selection.
+#[derive(Clone, Copy)]
+pub struct PrimaryPress {
+    pub at: (f32, f32),
+    /// Shift was held, with the setting that lets it paste over a program tracking the mouse.
+    pub over_tracking: bool,
+    /// The pointer moved too far for a click. The press is still held, so the program hears no
+    /// motion until the button is up.
+    pub dragged: bool,
+}
+
 pub struct Term {
     pub connection: Connection,
     pub frame: Option<Arc<Frame>>,
@@ -56,6 +84,9 @@ pub struct Term {
     /// While this client owns a live pane, its frames stay hidden until one arrives at this
     /// grid's size.
     initial_size: InitialSize,
+    /// Unanswered size-ownership claim for this pane on its current host epoch, for
+    /// `Status::claiming`.
+    pub pending_claim: Option<PendingClaim>,
     pub selection: Option<(usize, usize)>,
     selection_anchor: Option<(usize, usize)>,
     selection_unit: SelectionUnit,
@@ -64,12 +95,13 @@ pub struct Term {
     last_selection_input: Option<rex_rune::terminal::selection::Input>,
     copy_wanted: Option<u64>,
     cursor_style: CursorShape,
-    /// Local middle click origin; movement cancels primary paste.
-    pub primary_press: Option<(f32, f32)>,
+    /// The middle press that may paste the primary selection, until its button is up.
+    pub primary_press: Option<PrimaryPress>,
     restore_generation: u64,
     pub preedit: String,
     pub notice: Option<String>,
     pub scroll: f32,
+    scroll_target: Option<ScrollTarget>,
     /// A button press forwarded to the program, until its release: the gesture keeps going to
     /// the program even if the program stops tracking or Shift goes down mid-drag.
     pub mouse: Option<MouseGesture>,
@@ -81,7 +113,7 @@ pub struct Term {
     /// The link under the pointer while Ctrl is held, with the cell the pointer is on.
     pub link: Option<(usize, Link)>,
     /// The link a Ctrl+press went down on; releasing over the same link opens it.
-    pub pressed_link: Option<String>,
+    pub pressed_link: Option<Link>,
     /// The search field over the grid, while this terminal is being searched.
     pub search: Option<TextEdit>,
     /// The last text searched here and the corner the find bar is in.
@@ -96,6 +128,8 @@ pub struct Term {
     pending_copy_yank: Option<CopyYank>,
     /// Last delivered `(epoch, revision)` so each yank is copied at most once.
     last_copy_yank: Option<(u64, u64)>,
+    /// Pending live post-snapshot OSC 52 clipboard read query taken from `Model::clipboard_read`.
+    pending_clipboard_read: Option<rex_rune::terminal::osc52::Osc52Query>,
     /// Defense-in-depth: a script prompt or session inspector can block direct PTY input.
     pub panel_blocks_input: bool,
     /// Opt-in Mosh-style speculative local echo state (render-only overlay).
@@ -133,7 +167,7 @@ struct InitialSize {
 
 impl InitialSize {
     fn transition(&mut self, status: &Status) {
-        let live_owner = status.live && status.owner;
+        let live_owner = status.live && (status.owner || status.claiming);
         if live_owner != self.live_owner {
             self.expected = None;
             self.ready = false;
@@ -165,7 +199,7 @@ impl InitialSize {
 
     fn renders_at(&self, status: &Status, now: Instant) -> bool {
         !status.live
-            || !status.owner
+            || !(status.owner || status.claiming)
             || (self.live_owner && self.ready)
             || self.deadline().is_some_and(|deadline| now >= deadline)
     }
@@ -276,25 +310,45 @@ pub fn metrics_in(size: f32, font: &Typography, weights: &[u16]) -> Metrics {
 
 pub struct Status {
     pub live: bool,
+    /// Not live yet because the stream is still opening within `OPENING_GRACE`: nothing drawn
+    /// and nothing failed. Such a pane is blank, not reconnecting, so it shows no strip.
+    pub opening: bool,
     pub owner: bool,
+    /// This client asked to own the pane on the current connection epoch and has no answer
+    /// yet. Its first frame is held as an owner's is, since the claim and a resize follow.
+    pub claiming: bool,
+    /// The host's control connection is up, so a resize can be sent before the pane streams.
+    pub control: bool,
+    /// The server closed this terminal's stream permanently (WebSocket close code 4000).
+    pub closed_on_server: bool,
     pub status: String,
+}
+
+impl Status {
+    /// Whether the pane shows the reconnecting/error exception strip: neither live nor within
+    /// its healthy first-open grace window.
+    pub fn shows_strip(&self) -> bool {
+        !self.live && !self.opening
+    }
 }
 
 impl Term {
     pub fn new(connection: Connection) -> Self {
-        let (frame, restore_generation, copy_ended_epoch) = {
+        let (frame, restore_generation, copy_ended_epoch, seeded_size) = {
             let model = connection.model.lock().expect("terminal model");
             (
                 model.frame.clone(),
                 model.restore_generation,
                 model.copy_ended_epoch,
+                model.seeded_size,
             )
         };
         Self {
             connection,
             frame,
-            last_size: None,
+            last_size: seeded_size,
             rect: [0.; 4],
+            pending_claim: None,
             initial_size: InitialSize::default(),
             selection: None,
             selection_anchor: None,
@@ -309,6 +363,7 @@ impl Term {
             preedit: String::new(),
             notice: None,
             scroll: 0.,
+            scroll_target: None,
             mouse: None,
             mouse_cell: None,
             images: HashMap::new(),
@@ -322,6 +377,7 @@ impl Term {
             copy_ended_epoch,
             pending_copy_yank: None,
             last_copy_yank: None,
+            pending_clipboard_read: None,
             panel_blocks_input: false,
             local_echo: local_echo::Predictor::default(),
             local_echo_mode: LocalEcho::Off,
@@ -333,7 +389,25 @@ impl Term {
         }
     }
 
+    #[cfg(test)]
+    pub fn local_echo_mode(&self) -> LocalEcho {
+        self.local_echo_mode
+    }
+
+    /// Only Rex's own terminals echo locally. A plugin draws what it likes for a key, so its
+    /// pane stays at Off whatever the setting says.
     pub fn set_local_echo(&mut self, mode: LocalEcho) {
+        let mode = if self
+            .connection
+            .model
+            .lock()
+            .expect("terminal model")
+            .terminal_creator
+        {
+            mode
+        } else {
+            LocalEcho::Off
+        };
         if self.local_echo_mode != mode {
             self.local_echo_mode = mode;
             let model = self.connection.model.lock().expect("terminal model");
@@ -399,7 +473,19 @@ impl Term {
     }
 
     pub fn refresh(&mut self) {
-        let (frame, generation, notice, copy_yank, copy_ended_epoch, stream_epoch, live) = {
+        let (
+            frame,
+            generation,
+            notice,
+            copy_yank,
+            copy_ended_epoch,
+            clipboard_read,
+            stream_epoch,
+            live,
+            owner,
+            control_connected,
+            control_epoch,
+        ) = {
             let mut model = self.connection.model.lock().expect("terminal model");
             (
                 model.frame.clone(),
@@ -407,10 +493,22 @@ impl Term {
                 model.notice.take(),
                 model.copy_yank.take(),
                 model.copy_ended_epoch,
+                model.clipboard_read.take(),
                 model.stream_epoch,
-                model.connected && model.control_connected,
+                model.connected && model.control_connected && !model.unavailable,
+                model.owner,
+                model.control_connected,
+                model.control_epoch,
             )
         };
+        if owner
+            || !control_connected
+            || self
+                .pending_claim
+                .is_some_and(|claim| claim.answered || claim.epoch != control_epoch)
+        {
+            self.pending_claim = None;
+        }
         if notice.is_some() {
             self.notice = notice;
         }
@@ -422,14 +520,22 @@ impl Term {
             self.last_selection_input = None;
             self.copy_wanted = None;
             self.copy_mode_active = None;
+            self.reset_wheel_scroll();
             self.pending_copy_yank = None;
+            self.pending_clipboard_read = None;
+            self.pressed_link = None;
             self.restore_generation = generation;
+        } else if !live {
+            self.pending_clipboard_read = None;
+        } else if clipboard_read.is_some() {
+            self.pending_clipboard_read = clipboard_read;
         }
         if self
             .copy_mode_active
             .is_some_and(|epoch| self.copy_ended_epoch >= epoch)
         {
             self.copy_mode_active = None;
+            self.reset_wheel_scroll();
         }
         if let Some(yank) = copy_yank
             && Some((yank.epoch, yank.revision)) != self.last_copy_yank
@@ -474,13 +580,30 @@ impl Term {
         }
         self.initial_size
             .observe(frame.as_ref().map(|frame| (frame.cols, frame.rows)));
+        if !live
+            || frame.is_none()
+            || self
+                .frame
+                .as_ref()
+                .is_none_or(|f| f.stream_epoch != stream_epoch)
+        {
+            self.pressed_link = None;
+        }
         self.frame = frame;
         // The same cell may hold a different link, or none, after output.
-        if let Some((index, _)) = self.link.take() {
+        if let Some((index, previous)) = self.link.take() {
             self.link = self
                 .frame
                 .as_ref()
-                .and_then(|f| f.link_at(index))
+                .and_then(|f| {
+                    f.link_at_with(
+                        index,
+                        LinkOptions {
+                            files: live && matches!(previous.target, Target::LocalPath(_)),
+                            apps: live && matches!(previous.target, Target::App(_)),
+                        },
+                    )
+                })
                 .map(|l| (index, l));
         }
     }
@@ -514,11 +637,36 @@ impl Term {
                     } else {
                         // Large images borrow a content-addressed handle from Rune's
                         // ImageCache: never overwrite it with set_shared or reuse it
-                        // across the shared/cached boundary.
-                        cached.texture = image_texture(cache, pixels);
+                        // across the shared/cached boundary. The last frame that was
+                        // ready stays on screen until the new one is, so a program that
+                        // replaces a large image every frame does not blank the pane.
+                        let previous_entry = cached
+                            .entry
+                            .as_ref()
+                            .map(|(entry, asked)| (entry.id(), *asked));
+                        let held = if cached.ready() {
+                            Some(cached.texture.clone())
+                        } else {
+                            cached.held.take()
+                        };
+                        let (texture, mut entry) = image_texture(cache, pixels);
+                        // Retransmitting identical pixels returns the same content-addressed
+                        // entry; keep its original request time so upload grace cannot be
+                        // restarted indefinitely.
+                        if let (Some((new_entry, asked)), Some((prev_id, prev_asked))) =
+                            (&mut entry, previous_entry)
+                            && new_entry.id() == prev_id
+                        {
+                            *asked = prev_asked;
+                        }
+                        cached.texture = texture;
+                        cached.entry = entry;
+                        cached.held = if cached.ready() { None } else { held };
                         cached.shared = shared;
                     }
                     cached.pixels = Arc::clone(pixels);
+                } else if cached.held.is_some() && cached.ready() {
+                    cached.held = None;
                 }
                 cached.stamp = stamp;
             }
@@ -549,6 +697,7 @@ impl Term {
                 continue;
             }
             let shared = shares_pixels(pixels);
+            let mut entry = None;
             let texture = if shared {
                 match recycled
                     .get_mut(&(pixels.width, pixels.height))
@@ -558,16 +707,20 @@ impl Term {
                         texture.set_shared(pixels.width, pixels.height, Arc::clone(&pixels.rgba));
                         texture
                     }
-                    None => image_texture(cache, pixels),
+                    None => image_texture(cache, pixels).0,
                 }
             } else {
-                image_texture(cache, pixels)
+                let (texture, cache_entry) = image_texture(cache, pixels);
+                entry = cache_entry;
+                texture
             };
             self.images.insert(
                 (pixels.screen, pixels.id),
                 CachedImage {
                     pixels: Arc::clone(pixels),
                     texture,
+                    entry,
+                    held: None,
                     shared,
                     stamp,
                 },
@@ -617,14 +770,99 @@ impl Term {
     /// Stops waiting for a frame at this pane's size once the bound has passed; true the one
     /// time that changes what it draws.
     pub fn draw_anyway(&mut self, now: Instant) -> bool {
-        self.initial_size.give_up(now)
+        let changed = self.initial_size.give_up(now);
+        if changed {
+            self.pending_claim = None;
+        }
+        changed
+    }
+
+    /// Drops held previous frames for any replaced large image that is now resident or past
+    /// `LARGE_IMAGE_UPLOAD_GRACE`. Returns true if any pane image changed and needs a redraw.
+    pub fn release_held_images(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        for cached in self.images.values_mut() {
+            if cached.held.is_some() && cached.ready_at(now) {
+                cached.held = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Earliest time a decoded held large image hits `LARGE_IMAGE_UPLOAD_GRACE` when no GPU
+    /// uploader has made it resident yet.
+    pub fn held_image_deadline(&self, now: Instant) -> Option<Instant> {
+        self.images
+            .values()
+            .filter(|cached| cached.held.is_some())
+            .filter_map(|cached| {
+                let (entry, asked) = cached.entry.as_ref()?;
+                if entry.is_resident() || !entry.is_ready() {
+                    return None;
+                }
+                let deadline = *asked + LARGE_IMAGE_UPLOAD_GRACE;
+                (deadline > now).then_some(deadline)
+            })
+            .min()
+    }
+
+    /// When a pane opening its first stream stops staying blank and shows the exception strip.
+    pub fn opening_deadline(&self) -> Option<Instant> {
+        let m = self.connection.model.lock().expect("terminal model");
+        (!m.connected && m.control_connected && m.opening)
+            .then(|| {
+                m.opening_since
+                    .map(|since| since + rex_rune::connection::OPENING_GRACE)
+            })
+            .flatten()
+    }
+
+    /// Ends the opening grace window once `OPENING_GRACE` has elapsed; true the one time it
+    /// flips `opening` so the UI wakes once to show the exception strip.
+    pub fn expire_opening(&mut self, now: Instant) -> bool {
+        let mut m = self.connection.model.lock().expect("terminal model");
+        if !m.connected
+            && m.control_connected
+            && m.opening
+            && m.opening_since.is_some_and(|since| {
+                now.saturating_duration_since(since) >= rex_rune::connection::OPENING_GRACE
+            })
+        {
+            m.opening = false;
+            m.opening_since = None;
+            return true;
+        }
+        false
     }
 
     pub fn status(&self) -> Status {
+        self.status_at(Instant::now())
+    }
+
+    pub fn status_at(&self, now: Instant) -> Status {
         let m = self.connection.model.lock().expect("terminal model");
+        let opening = !m.connected
+            && !m.unavailable
+            && m.control_connected
+            && m.opening
+            && m.opening_since.is_none_or(|since| {
+                now.saturating_duration_since(since) < rex_rune::connection::OPENING_GRACE
+            });
         Status {
-            live: m.connected && m.control_connected,
+            // A block that is down takes no input, even while its stream is still open.
+            live: m.connected && m.control_connected && !m.unavailable,
+            opening,
             owner: m.owner,
+            claiming: !m.owner
+                && m.control_connected
+                && self.pending_claim.is_some_and(|claim| {
+                    !claim.answered
+                        && claim.epoch == m.control_epoch
+                        && now.saturating_duration_since(claim.sent) < INITIAL_SIZE_PATIENCE
+                }),
+            control: m.control_connected,
+            closed_on_server: m.closed_on_server,
             status: m.status.clone(),
         }
     }
@@ -665,6 +903,7 @@ impl Term {
             _ => false,
         };
         if is_pty_input && let Some(epoch) = self.copy_mode_active.take() {
+            self.reset_wheel_scroll();
             self.selection_revision = self.selection_revision.wrapping_add(1);
             let _ = self
                 .connection
@@ -775,6 +1014,115 @@ impl Term {
 
     pub fn clear_copy_mode_active(&mut self) {
         self.copy_mode_active = None;
+        self.reset_wheel_scroll();
+    }
+
+    fn reset_wheel_scroll(&mut self) {
+        self.scroll = 0.;
+        self.scroll_target = None;
+    }
+
+    /// Whether a wheel turn goes to the program rather than local scrollback.
+    fn wheel_goes_to_program(&self, shift: bool) -> bool {
+        !shift
+            && self.status().live
+            && (self.tracking()
+                || self
+                    .frame
+                    .as_ref()
+                    .is_some_and(|f| f.alt_screen && f.alternate_scroll))
+    }
+
+    pub fn scroll_target(&self, in_copy: bool, shift: bool) -> ScrollTarget {
+        if in_copy {
+            ScrollTarget::CopyMode
+        } else if self.wheel_goes_to_program(shift) {
+            ScrollTarget::Program
+        } else {
+            ScrollTarget::Local
+        }
+    }
+
+    /// Lines to dispatch for one wheel event, keeping the fractional remainder only for the
+    /// same destination. Recovers whole notches Rune reclassified precise after a fractional
+    /// tick run, using the window-scoped calibration passed in, without carrying that memory
+    /// across trackpad gestures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wheel_lines(
+        &mut self,
+        e: &WheelEvent,
+        cell_height: f32,
+        scale: f32,
+        multiplier: f32,
+        in_copy: bool,
+        last_ticked_wheel: &mut Option<(f64, f32)>,
+    ) -> f32 {
+        let target = self.scroll_target(in_copy, e.mods.shift);
+        if self.scroll_target != Some(target) {
+            self.scroll = 0.;
+            self.scroll_target = Some(target);
+        }
+        let effective_dy = e.unrouted_dy.filter(|dy| dy.is_finite()).unwrap_or(e.dy);
+        if e.touch || e.momentum || e.phase == GesturePhase::Began {
+            *last_ticked_wheel = None;
+        }
+        let normal_move = !e.touch && !e.momentum && e.phase == GesturePhase::Moved;
+        let mut ticks = None;
+        if !e.precise && !e.page {
+            if let Some(value) = e.ticks.filter(|ticks| ticks.is_finite()) {
+                ticks = Some(value);
+                if normal_move && value != 0.0 && effective_dy != 0.0 && effective_dy.is_finite() {
+                    let pts_per_tick = (effective_dy / value).abs();
+                    if pts_per_tick.is_finite()
+                        && pts_per_tick > 0.0
+                        && let Some(time) = e.time.filter(|time| time.is_finite())
+                    {
+                        *last_ticked_wheel = Some((time, pts_per_tick));
+                    }
+                }
+            }
+        } else if e.precise
+            && !e.page
+            && e.ticks.is_none()
+            && normal_move
+            && let Some((last_time, pts_per_tick)) = *last_ticked_wheel
+            && pts_per_tick > 0.0
+            && let Some(time) = e.time.filter(|time| time.is_finite())
+        {
+            let dt = time - last_time;
+            if (0.0..=0.5).contains(&dt) {
+                let candidate = effective_dy / pts_per_tick;
+                let magnitude = candidate.abs();
+                let whole = magnitude.round();
+                if whole >= 1.0 && (magnitude - whole).abs() <= 1e-3 {
+                    ticks = Some(candidate.round());
+                    *last_ticked_wheel = Some((time, pts_per_tick));
+                }
+            }
+        }
+        let delta = match ticks {
+            Some(ticks) => ticks * 3.0 * multiplier,
+            None => effective_dy / (cell_height * scale) * multiplier,
+        };
+        if delta.is_finite() {
+            if !self.scroll.is_finite() {
+                self.scroll = 0.;
+            }
+            self.scroll -= delta;
+            if !self.scroll.is_finite() {
+                self.scroll = 0.;
+            }
+        }
+        let lines = if self.scroll.is_finite() {
+            self.scroll.trunc()
+        } else {
+            self.scroll = 0.;
+            0.
+        };
+        if lines != 0. {
+            self.scroll -= lines;
+        }
+        lines
     }
 
     pub fn copy_visible_rows(&self, cell: (f32, f32)) -> Option<u16> {
@@ -799,6 +1147,7 @@ impl Term {
             .max(1);
         self.copy_epoch = epoch;
         self.copy_mode_active = Some(epoch);
+        self.reset_wheel_scroll();
         self.selection = None;
         self.selection_anchor = None;
         self.selecting = false;
@@ -841,6 +1190,10 @@ impl Term {
         Some(yank)
     }
 
+    pub fn take_clipboard_read(&mut self) -> Option<rex_rune::terminal::osc52::Osc52Query> {
+        self.pending_clipboard_read.take()
+    }
+
     pub fn visible_rows(&self, cell: (f32, f32)) -> usize {
         (self.rect[3] / cell.1).floor().max(1.) as usize
     }
@@ -871,7 +1224,9 @@ impl Term {
     }
 
     /// A non-owner never resizes; an owner sends its grid size whenever it changes.
-    pub fn resize_if_owner(&mut self, cell: (f32, f32)) {
+    /// Pre-stream resizes only run while `visible_focused` holds (the pane is visible in the
+    /// focused window) and never for a stream permanently closed on the server.
+    pub fn resize_if_owner(&mut self, cell: (f32, f32), visible_focused: bool) {
         let status = self.status();
         self.initial_size.transition(&status);
         if self.rect[2] <= 0. || self.rect[3] <= 0. {
@@ -883,7 +1238,12 @@ impl Term {
             (cols, rows),
             self.frame.as_ref().map(|frame| (frame.cols, frame.rows)),
         );
-        if !status.owner || !status.live {
+        // An owner sizes a visible focused pane as soon as the host is connected, before the
+        // pane streams, so the first snapshot already comes at this grid's size.
+        let may_resize = status.owner
+            && !status.closed_on_server
+            && (status.live || (status.control && visible_focused));
+        if !may_resize {
             self.last_size = None;
         } else if self.last_size != Some((cols, rows)) {
             self.last_size = Some((cols, rows));
@@ -911,9 +1271,18 @@ impl Term {
     }
 
     /// The openable link under a point in the grid's own coordinates, with its cell index.
-    pub fn link_at(&self, x: f32, y: f32, cell: (f32, f32)) -> Option<(usize, Link)> {
+    pub fn link_at(
+        &self,
+        x: f32,
+        y: f32,
+        cell: (f32, f32),
+        options: LinkOptions,
+    ) -> Option<(usize, Link)> {
         let index = self.index(x, y, cell);
-        self.frame.as_ref()?.link_at(index).map(|l| (index, l))
+        self.frame
+            .as_ref()?
+            .link_at_with(index, options)
+            .map(|l| (index, l))
     }
 
     /// The server's cell (column, row) under a point in the grid's own coordinates, clamped
@@ -950,28 +1319,22 @@ impl Term {
         if lines == 0 {
             return;
         }
-        if !shift && self.status().live {
+        if self.wheel_goes_to_program(shift) {
             if self.tracking() {
                 self.send_wheel(at, lines);
                 return;
             }
-            if self
-                .frame
-                .as_ref()
-                .is_some_and(|f| f.alt_screen && f.alternate_scroll)
-            {
-                let key = if lines < 0 { "up" } else { "down" };
-                if let Some(payloads) = keys::synthesize(key) {
-                    // Use ordinary key input so server bindings and terminal key modes apply.
-                    // Match the mouse-report limit for a single large wheel event.
-                    for _ in 0..lines.unsigned_abs().min(8) {
-                        for payload in &payloads {
-                            self.send(Command::Key(payload.clone()));
-                        }
+            let key = if lines < 0 { "up" } else { "down" };
+            if let Some(payloads) = keys::synthesize(key) {
+                // Use ordinary key input so server bindings and terminal key modes apply.
+                // Match the mouse-report limit for a single large wheel event.
+                for _ in 0..lines.unsigned_abs().min(8) {
+                    for payload in &payloads {
+                        self.send(Command::Key(payload.clone()));
                     }
                 }
-                return;
             }
+            return;
         }
         self.send(Command::Scroll(lines as isize));
     }
@@ -1058,6 +1421,7 @@ impl Term {
     pub fn end_selection(&mut self) {
         self.copy_wanted = None;
         self.primary_press = None;
+        self.pressed_link = None;
         if self.selecting
             && let Some(mut input) = self.last_selection_input
         {
@@ -1844,8 +2208,40 @@ fn decoration_shape(style: &RunStyle, width: f32, height: f32, px: f32) -> Shape
 struct CachedImage {
     pixels: Arc<ImagePixels>,
     texture: rune::Pixels,
+    /// The cache entry behind a large image's `texture`, which says when it is ready, and
+    /// when it was asked for.
+    entry: Option<(rune::Image, Instant)>,
+    /// The last ready texture of a replaced large image, drawn until `texture` is ready.
+    held: Option<rune::Pixels>,
     shared: bool,
     stamp: u64,
+}
+
+impl CachedImage {
+    /// Whether `texture` can be drawn at `now`: shared handles are ready at once, cached
+    /// ones once Rune has uploaded them to the GPU. Decoded is not enough: a decoded image
+    /// that is not resident draws nothing while its upload runs. Without a GPU uploader
+    /// (tests, or a lost device) nothing becomes resident, so a decoded image counts as
+    /// ready after a grace period rather than holding the old frame forever.
+    fn ready_at(&self, now: Instant) -> bool {
+        self.entry.as_ref().is_none_or(|(entry, asked)| {
+            entry.is_resident()
+                || (entry.is_ready()
+                    && now.saturating_duration_since(*asked) >= LARGE_IMAGE_UPLOAD_GRACE)
+        })
+    }
+
+    fn ready(&self) -> bool {
+        self.ready_at(Instant::now())
+    }
+
+    /// The texture to draw: the newest once it is ready, until then the last one that was.
+    fn drawn(&self) -> &rune::Pixels {
+        match &self.held {
+            Some(held) if !self.ready() => held,
+            _ => &self.texture,
+        }
+    }
 }
 
 /// Kitty tiles are small enough for Rune's zero-copy shared path, which uploads
@@ -1853,19 +2249,30 @@ struct CachedImage {
 /// cache's off-thread premultiplied mips instead.
 const SHARED_IMAGE_MAX: u32 = 2048;
 
+/// How long a decoded large image may wait for its GPU upload before it is drawn anyway.
+const LARGE_IMAGE_UPLOAD_GRACE: Duration = Duration::from_millis(500);
+
 /// Whether this image takes Rune's zero-copy shared path rather than the cache's mips.
 fn shares_pixels(pixels: &ImagePixels) -> bool {
     pixels.width.max(pixels.height) <= SHARED_IMAGE_MAX
 }
 
-fn image_texture(cache: &rune::ImageCache, pixels: &ImagePixels) -> rune::Pixels {
+/// A handle for these pixels, with the cache entry behind it when the image is large.
+fn image_texture(
+    cache: &rune::ImageCache,
+    pixels: &ImagePixels,
+) -> (rune::Pixels, Option<(rune::Image, Instant)>) {
     if shares_pixels(pixels) {
-        rune::Pixels::from_shared(pixels.width, pixels.height, Arc::clone(&pixels.rgba))
+        (
+            rune::Pixels::from_shared(pixels.width, pixels.height, Arc::clone(&pixels.rgba)),
+            None,
+        )
     } else {
-        cache
-            .rgba(pixels.width, pixels.height, Arc::clone(&pixels.rgba))
-            .pixels()
-            .clone()
+        let entry = cache.rgba(pixels.width, pixels.height, Arc::clone(&pixels.rgba));
+        // Upload off the UI thread as soon as it is decoded, so the held frame can give way
+        // to this one without a blank frame in between.
+        entry.warm();
+        (entry.pixels().clone(), Some((entry, Instant::now())))
     }
 }
 
@@ -2179,7 +2586,7 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
             let pixels = &image.pixels;
             if let Some(cached) = term.images.get(&(pixels.screen, pixels.id)) {
                 grid =
-                    grid.child(image_el(image, &cached.texture, frame, m, start).key(node.clone()));
+                    grid.child(image_el(image, cached.drawn(), frame, m, start).key(node.clone()));
             }
         }
         grid
@@ -2424,11 +2831,12 @@ fn link_marks(
 ) -> Vec<El> {
     let (cw, ch) = m.cell;
     let cols = frame.cols as usize;
-    let help = format!(
-        "{}+click to open {}",
-        super::platform::keys::primary_name(),
-        link.uri
-    );
+    let key_name = super::platform::keys::primary_name();
+    let help = match &link.target {
+        Target::Url(uri) => format!("{key_name}+click to open {uri}"),
+        Target::App(uri) => format!("{key_name}+click for app link {}", uri.as_str()),
+        Target::LocalPath(path) => format!("{key_name}+click to review local path {path}"),
+    };
     let color = frame
         .cells
         .get(link.start / cols)
@@ -2740,7 +3148,11 @@ mod tests {
     fn an_owner_waits_once_per_live_ownership_epoch_and_a_non_owner_never_waits() {
         let status = |live, owner| Status {
             live,
+            opening: false,
             owner,
+            claiming: false,
+            control: live,
+            closed_on_server: false,
             status: String::new(),
         };
         let mut size = InitialSize::default();
@@ -2806,7 +3218,11 @@ mod tests {
     fn a_wait_that_runs_out_ends_once_even_if_the_size_never_comes() {
         let status = Status {
             live: true,
+            opening: false,
             owner: true,
+            claiming: false,
+            control: true,
+            closed_on_server: false,
             status: String::new(),
         };
         let mut size = InitialSize::default();
@@ -2822,6 +3238,178 @@ mod tests {
         assert!(
             size.renders(&status),
             "the same ownership epoch doesn't wait again"
+        );
+    }
+
+    #[test]
+    fn a_pending_claim_holds_the_first_frame_like_ownership_and_not_a_moment_longer() {
+        let status = |owner, claiming| Status {
+            live: true,
+            opening: false,
+            owner,
+            claiming,
+            control: true,
+            closed_on_server: false,
+            status: String::new(),
+        };
+        let mut size = InitialSize::default();
+        size.transition(&status(false, true));
+        size.layout((100, 30), Some((80, 24)));
+        assert!(
+            !size.renders(&status(false, true)),
+            "a frame at the old size waits for the claim"
+        );
+        // The claim lands: still one wait, for the frame at this grid's size.
+        size.transition(&status(true, false));
+        assert!(!size.renders(&status(true, false)));
+        size.layout((100, 30), Some((100, 30)));
+        assert!(size.renders(&status(true, false)));
+        // Refused (another client keeps it): drawn as it is, at once.
+        let mut size = InitialSize::default();
+        size.transition(&status(false, true));
+        size.layout((100, 30), Some((80, 24)));
+        size.transition(&status(false, false));
+        assert!(size.renders(&status(false, false)));
+    }
+
+    #[test]
+    fn an_owner_sizes_its_pane_before_the_pane_streams() {
+        let (host, sent) = flume::unbounded();
+        let connection = rex_rune::connection::Connection {
+            model: Default::default(),
+            commands: rex_rune::connection::TerminalSender::new(host, "s".into(), "b".into()),
+            wake: flume::unbounded().1,
+        };
+        {
+            let mut m = connection.model.lock().unwrap();
+            m.owner = true;
+            m.control_connected = true;
+            m.opening = true;
+        }
+        let mut term = Term::new(connection.clone());
+        term.rect = [0., 0., 900., 360.];
+        term.resize_if_owner((9., 18.), true);
+        let resized = sent.try_iter().any(|command| {
+            matches!(command, rex_rune::connection::HostCommand::Terminal { command, .. }
+                if matches!(command, Command::Resize(100, 20, 9, 18)))
+        });
+        assert!(resized, "sized while its stream is still opening");
+        connection.model.lock().unwrap().control_connected = false;
+        term.resize_if_owner((9., 18.), true);
+        assert!(
+            sent.try_iter().next().is_none(),
+            "nothing while the host is away"
+        );
+    }
+
+    #[test]
+    fn pre_stream_resize_skips_hidden_unfocused_and_server_closed_panes() {
+        let (host, sent) = flume::unbounded();
+        let connection = rex_rune::connection::Connection {
+            model: Default::default(),
+            commands: rex_rune::connection::TerminalSender::new(host, "s".into(), "b".into()),
+            wake: flume::unbounded().1,
+        };
+        {
+            let mut m = connection.model.lock().unwrap();
+            m.owner = true;
+            m.control_connected = true;
+            m.opening = true;
+        }
+        let mut term = Term::new(connection.clone());
+        term.rect = [0., 0., 900., 360.];
+        // Hidden tab, background session, or unfocused window: no pre-stream resize.
+        term.resize_if_owner((9., 18.), false);
+        assert!(
+            sent.try_iter().next().is_none(),
+            "pre-stream resize must not fire when not visible in the focused window"
+        );
+        // Server permanently closed the terminal (4000): no resize even when visible and focused.
+        connection.model.lock().unwrap().closed_on_server = true;
+        term.resize_if_owner((9., 18.), true);
+        assert!(
+            sent.try_iter().next().is_none(),
+            "closed-on-server pane must never send Resize"
+        );
+    }
+
+    #[test]
+    fn seeded_size_skips_matching_first_resize_and_sends_when_grid_differs() {
+        let (host, sent) = flume::unbounded();
+        let connection = rex_rune::connection::Connection {
+            model: Default::default(),
+            commands: rex_rune::connection::TerminalSender::new(host, "s".into(), "b".into()),
+            wake: flume::unbounded().1,
+        };
+        {
+            let mut m = connection.model.lock().unwrap();
+            m.owner = true;
+            m.control_connected = true;
+            m.opening = true;
+            m.seeded_size = Some((100, 20));
+        }
+        let mut term = Term::new(connection);
+        term.rect = [0., 0., 900., 360.];
+        term.resize_if_owner((9., 18.), true);
+        assert!(
+            sent.try_iter().next().is_none(),
+            "matching size already sent by bring_up is not sent twice"
+        );
+        term.rect = [0., 0., 990., 360.];
+        term.resize_if_owner((9., 18.), true);
+        assert!(
+            sent.try_iter().any(|c| matches!(
+                c,
+                rex_rune::connection::HostCommand::Terminal {
+                    command: Command::Resize(110, 20, 9, 18),
+                    ..
+                }
+            )),
+            "a differing grid still sends Resize"
+        );
+    }
+
+    #[test]
+    fn pending_claim_clears_on_reconnect_within_patience_and_opening_grace_expires_once() {
+        let (host, _sent) = flume::unbounded();
+        let connection = rex_rune::connection::Connection {
+            model: Default::default(),
+            commands: rex_rune::connection::TerminalSender::new(host, "s".into(), "b".into()),
+            wake: flume::unbounded().1,
+        };
+        let now = Instant::now();
+        {
+            let mut m = connection.model.lock().unwrap();
+            m.connected = false;
+            m.control_connected = true;
+            m.control_epoch = 1;
+            m.opening = true;
+            m.opening_since = Some(now);
+        }
+        let mut term = Term::new(connection.clone());
+        term.pending_claim = Some(PendingClaim {
+            epoch: 1,
+            sent: now,
+            answered: false,
+        });
+        // Within opening grace: no strip.
+        assert!(!term.status_at(now).shows_strip());
+        assert!(term.status_at(now).claiming);
+        // After OPENING_GRACE: strip shows and expire_opening fires once.
+        let after_grace = now + rex_rune::connection::OPENING_GRACE;
+        assert!(term.status_at(after_grace).shows_strip());
+        assert!(term.expire_opening(after_grace));
+        assert!(!term.expire_opening(after_grace));
+        // Reconnect within 500 ms bumps epoch to 2: old epoch's pending claim no longer holds frame.
+        {
+            let mut m = connection.model.lock().unwrap();
+            m.connected = true;
+            m.control_epoch = 2;
+        }
+        let within_patience = now + Duration::from_millis(100);
+        assert!(
+            !term.status_at(within_patience).claiming,
+            "epoch change within 500 ms invalidates old pending claim"
         );
     }
 
@@ -3121,7 +3709,7 @@ mod tests {
             .frame(&terminal)
             .unwrap();
         let link = frame.link_at(3).expect("hyperlink");
-        assert_eq!(link.uri, "https://evil.example/");
+        assert_eq!(link.target.as_str(), "https://evil.example/");
         struct LinkState {
             frame: Frame,
             link: Link,

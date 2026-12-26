@@ -220,21 +220,7 @@ impl Run {
             }
             Run::CloseApp => tx.close_window(),
             Run::ServerAction(name) => {
-                // Asked once, as a bound key asks: a failure is a notice, never a retry.
-                let mut request = rexrs::api::client::Action::new(name).origin("palette");
-                request.session_id = s.model().selected.clone();
-                if request.session_id.is_some() {
-                    request.block_id = s.focused_block();
-                }
-                let window = s.focused_action_window();
-                s.send(
-                    s.active,
-                    HostCommand::Action {
-                        generation: s.keymap_generation,
-                        request: Box::new(request),
-                        window,
-                    },
-                );
+                s.run_server_action(rexrs::api::client::Action::new(name).origin("palette"));
             }
             Run::HomeAction(name) => s.run_home_action(name, None, "palette"),
             Run::Config(row) => s.run_config_row(row, tx),
@@ -469,7 +455,27 @@ fn split_id(way: SplitWay) -> &'static str {
 pub(super) const UNDO_CLOSE_OFF: &str = "Undo close is off in Settings → Interface";
 
 impl Workspace {
-    fn undo_close_blocked(&self) -> Option<&'static str> {
+    /// Bound keys and Commands address the same confirmed pane. An omitted
+    /// block ID would let the server choose the previous pane during navigation.
+    pub(super) fn run_server_action(&mut self, mut request: rexrs::api::client::Action) {
+        if self.input_waits_for_pane() {
+            return;
+        }
+        request.session_id = self.model().selected.clone();
+        if request.session_id.is_some() {
+            request.block_id = self.input_block();
+        }
+        self.send(
+            self.active,
+            HostCommand::Action {
+                generation: self.keymap_generation,
+                request: Box::new(request),
+                window: self.focused_action_window(),
+            },
+        );
+    }
+
+    pub(super) fn undo_close_blocked(&self) -> Option<&'static str> {
         let model = self.model();
         if !model.connected {
             Some(UNDO_CLOSE_DISCONNECTED)
@@ -562,7 +568,7 @@ impl Workspace {
         for (index, host) in self.settings.hosts.iter_mut().enumerate() {
             host.collapsed |= index != active;
         }
-        self.save();
+        self.save_state();
     }
 
     fn session_commands(&self) -> Vec<Command> {
@@ -818,6 +824,9 @@ impl Workspace {
             Command::new(id, G, label, Intent::Pane(target.clone(), action))
                 .enabled(self.pane_verb_available(&target, action))
         };
+        // A plugin block drawn as a terminal has no shell behind it.
+        let shell_only =
+            (!self.is_terminal_pane(&target)).then_some("Works only in a terminal pane");
         // The pane menu's groups in its order, with search and focus, which act on the
         // focused pane, beside the clipboard and the layout.
         let mut rows = vec![
@@ -1007,9 +1016,11 @@ impl Workspace {
                 .section(4),
             pane("pane.download", "Download file…", PaneAction::Download)
                 .keywords("save fetch get file transfer")
+                .blocked_by(shell_only)
                 .section(4),
             pane("pane.insert_path", "Insert path…", PaneAction::InsertPath)
                 .keywords("file folder directory paste")
+                .blocked_by(shell_only)
                 .section(4),
             pane(
                 "pane.go_to_directory",
@@ -1017,6 +1028,7 @@ impl Workspace {
                 PaneAction::GoToDirectory,
             )
             .keywords("cd change folder")
+            .blocked_by(shell_only)
             .section(4),
             pane("pane.clear", "Clear terminal", PaneAction::Clear)
                 .keywords("screen scrollback")
@@ -1080,6 +1092,16 @@ impl Workspace {
         if let Some(reason) = &blocked {
             edit = edit.detail(reason.clone());
         }
+        let step = |id: &'static str, way: &str, delta| {
+            Command::new(
+                id,
+                G,
+                format!("Move host {name} {way}"),
+                Intent::MoveHost(self.hosts[host].id, delta),
+            )
+            .enabled(self.host_beside(host, delta).is_some())
+            .keywords("reorder order sidebar")
+        };
         let mut rows = vec![
             Command::action("host.switch", G, "Switch host…", "client.host.switch"),
             Command::new("host.add", G, "Add host…", Intent::AddHost)
@@ -1092,6 +1114,8 @@ impl Workspace {
                 Intent::HostShell(host),
             )
             .detail(self.shell(host).unwrap_or_default()),
+            step("host.move_up", "up", -1),
+            step("host.move_down", "down", 1),
             Command::new(
                 "host.remote_control",
                 G,
@@ -1109,6 +1133,16 @@ impl Workspace {
             )
             .enabled(self.pair_address().is_some())
             .keywords("tailscale qr phone"),
+            Command::action(
+                "host.pairing.open",
+                G,
+                "Pair new device…",
+                super::server_pairing::ACTION,
+            )
+            .enabled(
+                super::server_pairing::available(&self.hosts[host].model, &saved.endpoint).is_ok(),
+            )
+            .keywords("pair qr phone device"),
             Command::new("host.reconnect", G, "Reconnect host", Intent::Retry)
                 .keywords("retry connection"),
             Command::action(actions::UNDO_CLOSE, G, "Undo close", actions::UNDO_CLOSE)
@@ -1168,11 +1202,17 @@ impl Workspace {
             Command::new(
                 "host.filter",
                 G,
-                "Filter sidebar hosts…",
+                if self.activity_sidebar() {
+                    "Filter sidebar activity…"
+                } else if self.by_state() {
+                    "Filter sidebar tabs…"
+                } else {
+                    "Filter sidebar hosts…"
+                },
                 Intent::OpenHostFilter,
             )
-            .enabled(self.hosts.len() > 1)
-            .keywords("online hosts hide show sidebar"),
+            .enabled(self.has_sidebar_filters())
+            .keywords("online hosts hide show sidebar idle"),
             Command::action(
                 "host.collapse_others",
                 G,
@@ -1226,10 +1266,23 @@ impl Workspace {
                 "client.sidebar.toggle",
             )
             .keywords("toggle sessions"),
+            Command::action(
+                "view.sidebar_activity",
+                G,
+                if self.activity_sidebar() {
+                    "Show all tabs in sidebar"
+                } else {
+                    "Show activity in sidebar"
+                },
+                actions::SIDEBAR_ACTIVITY_TOGGLE,
+            )
+            .keywords("toggle activity eye by state panes"),
             Command::new(
                 "view.tab_position",
                 G,
-                if position != TabPosition::Top {
+                if position != TabPosition::Top && self.settings.interface.keep_tabs_in_toolbar {
+                    "Show tabs in toolbar only"
+                } else if position != TabPosition::Top {
                     "Show tabs in toolbar"
                 } else {
                     "Show tabs in sidebar"
@@ -1672,6 +1725,12 @@ impl Workspace {
         let mut commands = self.session_commands();
         commands.extend(self.tab_commands_group());
         commands.extend(self.pane_commands());
+        if self.navigation.awaiting_pane() {
+            for command in &mut commands {
+                command.entry.enabled = false;
+                command.blocked_reason = Some(Cow::Borrowed("Waiting for pane focus"));
+            }
+        }
         commands.extend(self.host_commands());
         let after_host = commands.len();
         commands.extend(self.view_commands());

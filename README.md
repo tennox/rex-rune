@@ -26,6 +26,11 @@ client, launcher and icons, never the `rex` server.
   or `sudo zypper install rex-rune`.
   Other glibc 2.39+ systems use the signed installer:
   `curl --proto '=https' --tlsv1.2 -fsSL https://github.com/shuv1337/rex-rune/releases/latest/download/install.sh | sh`.
+  Releases after 0.21.0 add x86_64 and aarch64 [AppImages](docs/install.md#appimage)
+  for immutable desktops such as Bazzite and Fedora Kinoite (no root or `rpm-ostree`
+  layering; Gear Lever adds them to the menu). Starting with the release after 0.22.0
+  they are built on Ubuntu 22.04 and need only glibc 2.35. The installer needs no root
+  there either.
   `.deb`, tarball, Nix, signatures and uninstall are in
   [Installing Rex Rune](docs/install.md).
 - **macOS: source build only.** Build with the Xcode command-line tools and Zig;
@@ -38,11 +43,12 @@ client, launcher and icons, never the `rex` server.
 
 - **Hosts and discovery.** Saved hosts over Unix sockets, HTTPS/WSS and SSH;
   tailnet discovery lists machines and, on API 12, each listener's endpoint,
-  transport and admission rules.
+  transport and admission rules. Drag hosts into your own order in the sidebar.
 - **Sessions and tabs.** A host contains sessions; each session's Rex windows
   become tabs. Searchable switcher (`Ctrl K`), optional sidebar, Back/Forward
-  history, server-side focus history (API 19+, across panes, tabs and sessions)
-  and a `<tab> - <session> · <host>` window title.
+  history, server-side focus history (API 19+, across panes, tabs and sessions),
+  `rex://session` links to a session or tab, and a `<tab> - <session> · <host>`
+  window title.
 - **Tab management.** Close, rename, mute, reorder in server order, close other
   tabs or fill the toolbar; optional generated program and directory titles, and
   optional tab numbers (each tab's position, the index **Go to tab** takes).
@@ -70,9 +76,39 @@ client, launcher and icons, never the `rex` server.
   `Ctrl Shift Up/Down` moves between shell prompt marks without sending input.
   Ctrl+click (⌘-click) opens http, https, ftp and mailto links with a target
   tooltip, where the platform can.
+- **App links (Linux prototype).** Under **Settings → Terminal → Links**,
+  **Links that open apps** controls Ctrl+click on links such as `ssh://user@host`.
+  **Ask First** shows the actual destination with Cancel focused. **Always Open**
+  skips that prompt. **Never Open** disables app links. Any program, including
+  one on a remote host, can print a link that launches an app on this computer.
+  The desktop portal handles the request and may still ask you to choose an app.
+  Only hierarchical links with a host are supported. SSH links accept a login,
+  host and optional port. These choices leave web, mail, FTP and file links unchanged,
+  and a printed `rex://` link is never handed to the desktop.
+- **Local file links (Linux prototype).** On your personal default Rex socket,
+  Ctrl+click an absolute path or a local `file:` link to review the destination.
+  Quote paths containing spaces or use `%20` in a URI. Cancel has focus.
+  Review the filename and full path. Non-ASCII paths also have an escaped
+  spelling. **Open with…** asks the desktop for an app. Rex Rune blocks
+  symbolic links and requests a folder view for files with any execute bit
+  set or a launcher, installer or script suffix (`.desktop`, `.AppImage`,
+  `.flatpakref`, `.deb`, `.rpm`, `.sh`, `.py`, `.jar` and others). Paths
+  printed by any other host are not links. Trust both the file and the chosen app.
+  The desktop receives a read-only descriptor, but another writer can still
+  change the contents and the app may reopen the path.
+  Both actions can access network mounts. If preparation takes more than
+  ten seconds, Rex Rune sends no open or reveal request to the desktop.
+  Pending filesystem operations may continue and occupy one of four
+  file-action slots until they return.
+  This requires [openat2](https://man7.org/linux/man-pages/man2/openat2.2.html)
+  and the [OpenURI desktop portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.OpenURI.html)
+  version 3 or later. If either is unavailable, the action stops.
+  Check the path even inside a local pane. A nested SSH session or container
+  can print a path that refers to a different file on this computer.
 - **Selection and clipboard.** Word and line selection, drag autoscroll, Shift
   selection over mouse-reporting programs, copy on selection, opt-in PRIMARY
-  ownership and focused-pane OSC 52 copies that never answer reads.
+  ownership, focused-pane OSC 52 copies and opt-in OSC 52 clipboard reads
+  (**Ask** by default under Settings → Terminal → Permissions).
 - **Paths and uploads.** **Insert path…** and **Go to directory…** browse the
   terminal's machine and paste a quoted path, or `cd <path>`, without Enter;
   drop or paste files to upload them (API 11+).
@@ -82,7 +118,11 @@ client, launcher and icons, never the `rex` server.
 - **Listening ports.** **Show listening ports…** in Commands lists TCP listeners
   in this session (API 15+); the pane menu puts that pane first. Enter copies the
   bind address. Ctrl+Enter (Cmd+Enter on macOS) opens supported ports on Unix-socket
-  hosts or copies an `ssh -L` command for SSH hosts.
+  hosts or copies an `ssh -L` command for SSH hosts. On SSH hosts, choose
+  **Forward** or press Ctrl+Shift+Enter (Cmd+Shift+Enter on macOS) for a
+  `127.0.0.1` or `0.0.0.0` listener. Once the local address appears, Ctrl+Enter
+  opens it in your browser. **Stop** ends the forward. If the listener disappears
+  or Rex disconnects, look under **Managed forwards** on that host.
   [Scope and limits](docs/parity-2026-11/listening-ports.md#slice-2-ui).
 - **Program resume.** **Show program resume…** in Commands lists resume
   records by pane (API 24+), including the detected source on API 27;
@@ -92,7 +132,9 @@ client, launcher and icons, never the `rex` server.
   [Scope and limits](docs/parity-2026-11/program-resume.md).
 - **Fonts and themes.** 50 built-in chrome palettes, custom TOML, JSON, Ghostty
   and `.itermcolors` themes, and optional **Match system appearance** with
-  separate light and dark choices. Optional terminal themes are declared to the server.
+  separate light and dark choices. A new install matches the system appearance
+  from its first launch; on Linux a desktop that states no light or dark
+  preference gets the light theme. Optional terminal themes are declared to the server.
   Installed fonts have a picker and ordered fallbacks, alongside
   bundled IBM Plex Mono and Symbols Nerd Font, font size and live metrics.
   **Font weight** lists the weights the terminal font has, **Italic** is a
@@ -104,7 +146,7 @@ client, launcher and icons, never the `rex` server.
   Advanced font settings offer opt-in **Ligatures** for compatible terminal
   fonts while Character spacing is zero.
 - **Layout and interface.** Zoom, independent padding, density, pane outline,
-  header fading, inactive pane fading, focus follows mouse, tab icon count and
+  header fading, inactive pane fading, focus follows mouse, animation style, tab icon count and
   colour, tab fill, toolbar visibility, optional hiding of toolbar buttons, full
   screen, and a Linux borderless window whose Close, Minimize and Maximize
   buttons follow the desktop's button layout and whose corners can be rounded; on macOS the toolbar is the title row
@@ -112,8 +154,11 @@ client, launcher and icons, never the `rex` server.
 - **Activity.** OSC 7501 reports program status; terminal BEL separately marks
   unseen bells. OSC 9;4 draws progress; program icons mark tabs and headers.
   Activity groups by priority or session with filters, ages, a chip and
-  unopened-session coverage. Sidebar and switcher rows show session activity
-  words. See [Activity](docs/configuration.md#activity).
+  unopened-session coverage; in **By state**, an eye toggle switches between
+  **All Tabs** and **Activity** (one row per reporting pane, click to focus
+  that split, **Show Idle Tabs** per view while hidden tabs stay searchable)
+  with an optional **Keep tabs in toolbar** setting. Sidebar and switcher rows
+  show session activity words. See [Activity](docs/configuration.md#activity).
 - **Notifications and sounds.** Desktop notifications on Linux/BSD and macOS,
   including program-sent OSC 9 and OSC 777. Optional default-off activity
   sounds, per-kind switches, tab mute, service check and test. Windows sharing
@@ -138,8 +183,9 @@ client, launcher and icons, never the `rex` server.
   Updates and About, with Settings search and history. Copy version or debug
   info omits host names, addresses, sessions, ids and credentials.
 - **Integrations and updates.** Rex's skill and hooks for Claude Code, Codex,
-  OpenCode, Pi and OMP; signed update checks, channel guidance and **Update now**
-  for eligible install.sh and pacman installs.
+  OpenCode, Pi, Antigravity (Rex 1.1.0-preview.1 or newer) and OMP; signed update
+  checks, channel guidance and **Update now** for eligible install.sh and pacman
+  installs.
 
 Rex Rune does not yet do everything the official Rex clients do. Parity with
 them is the aim, and [the parity ledger](docs/parity-rules.md) lists what is
@@ -187,6 +233,9 @@ rex-rune --endpoint ssh://me@my-host.example.ts.net --session work
 
 # Run a command in a new session, starting in a folder; keep it open after it exits.
 rex-rune --title Logs --dir ~/app --hold -e tail -f log/dev.log
+
+# Open a session, or one of its tabs, from a link copied in Rex Rune.
+rex-rune 'rex://session?host=ssh://me%40my-host.example.ts.net&session=session:01234567-89ab-cdef-0123-456789abcde1'
 ```
 
 `--endpoint` overrides a nonblank `REX_SERVER`, which overrides the last active
@@ -203,10 +252,18 @@ launch reopens. `--dir` names a folder on the server's machine (a relative one
 is taken from the current folder; Rex starts in home if it is missing). Without
 `--hold`, Rex closes the command's terminal and tab when it exits, unless it
 failed within about a quarter of a second, which Rex keeps open so the error
-can be read; the session stays on the server, empty, and the Rex Rune window
-stays open. `--app-id` sets the window's app id or X11 class on Linux and the
-BSDs; macOS and Windows ignore it. Checked against Rex 1.0.2-snapshot.3043 (API
-37) and an older snapshot that negotiates API 21.
+can be read and keeps that window and session open. Closing the running tab or
+pane by hand before the command exits also leaves the disposable session empty.
+Rex Rune then closes the disposable session automatically once it has no blocks
+or windows left, unless `--keep-session` or `--new` was given or another tab,
+block or detached block remains. The close goes through the normal session close
+path and closes only that empty, windowless session, so nothing is lost; it
+asks for no undo hold, and reconnect leaves the session alone. The Rex Rune
+window stays open. `--app-id` sets the window's app id or X11 class on Linux and
+the BSDs; macOS and Windows ignore it. Rex's own `--exec` and `--hold` terminal
+exit behavior was checked against Rex 1.0.2-snapshot.3043 (API 37) and an older
+snapshot that negotiates API 21; Rex Rune's auto-close path is covered by the
+mock-server and headless UI tests.
 
 ### Use as the default terminal (xdg-terminal-exec)
 
@@ -218,10 +275,25 @@ first line of `~/.config/xdg-terminals.list` (create the file if needed).
 
 A launch that runs a program opens a new Rex Rune window with its own new
 session on the active host; it does not reuse an open window. When the program
-exits, its terminal closes (or stays, with `--hold`, or after a quick failure),
-and the empty session and the window stay until you close them. Opening the
-terminal with no program runs plain `rex-rune`, which opens the saved workspace
-as usual.
+exits, its terminal closes (or stays, with `--hold`, or after a quick failure,
+which keeps its window and session open), and the empty disposable session
+closes automatically unless `--keep-session` or `--new` was given or another
+tab or block remains. Closing the running tab or pane by hand also leads to
+that auto-close. The close goes through the normal session close path and
+closes only the empty, windowless session, with no undo hold; the Rex Rune
+window stays open. Opening the terminal with no program runs plain `rex-rune`,
+which opens the saved workspace as usual.
+
+### Session and tab links
+
+Right-click a session for **Copy session link**, or a tab for **Copy tab link**,
+to copy a `rex://session` link. Opening the link (clicking it, `xdg-open`, or
+`rex-rune <link>`) switches to that session or tab in a Rex Rune window already
+open on the same display, or opens one. A link only opens hosts you have saved:
+it never adds or connects to another. Copied links never contain a password,
+token or user name from a web endpoint. The desktop entry registers
+`x-scheme-handler/rex`, so the `.deb`, `.rpm`, pacman package, AppImage and
+`install.sh` launchers all accept links. See [Session links](docs/session-links.md).
 
 ### Work with several servers in one window
 
@@ -236,7 +308,9 @@ split actions. Closing a slot leaves its terminals running.
 
 Preferences live in `$XDG_CONFIG_HOME/rex-rune/workspace.json` (on macOS,
 `~/Library/Application Support/rex-rune/workspace.json`); shortcut overrides live
-in `shortcuts.json` beside it. Use `--config <path>` for a separate workspace.
+in `shortcuts.json` beside it. The last host and session, folded hosts, sidebar
+and window size are kept apart, in `$XDG_STATE_HOME/rex-rune/state.json`, so
+`workspace.json` can be versioned. Use `--config <path>` for a separate workspace.
 Put custom palettes in `themes/` beside the settings file, such as
 `~/.config/rex-rune/themes/` on Linux. The Chrome picker also finds installed
 Ghostty themes without copying them. See [theme formats and an example](docs/configuration.md#themes).
@@ -304,10 +378,10 @@ details are in [Building and
 development](docs/building.md#vendored-dependencies).
 
 Thanks to [Superlogical Rex](https://www.superlogical.com/rex) for the server
-and protocol this client follows (API revision 41, with revisions 0-40 also
+and protocol this client follows (API revision 64, with revisions 0-63 also
 supported), and to [m4nik1/rex-linux-client](https://github.com/m4nik1/rex-linux-client)
 and [noahdunnagan/rmx](https://github.com/noahdunnagan/rmx) for protocol work
 that served as references.
 
-See [the API compatibility record](docs/server-api41.md) for the tested Rex
+See [the API compatibility record](docs/server-api64.md) for the tested Rex
 builds and their wire behavior.

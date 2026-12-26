@@ -4,7 +4,7 @@ use super::{
     panel::Intent,
     settings_kit::{
         ChipTone, button, card, disclosure, footnote, page, preview_well, row_frame, section,
-        select_row, setting, state_chip, stepper, value_popup,
+        select_row, setting, setting_wide, state_chip, stepper, value_popup,
     },
     term::{
         self,
@@ -14,9 +14,13 @@ use super::{
     workspace::Workspace,
 };
 use rex_rune::settings::terminal::{
-    CursorBlink, CursorStyle, LocalEcho, OptionKey, SelectionColor, TerminalConfig,
+    ClipboardReadAccess, CursorBlink, CursorStyle, LocalEcho, NewTabCwd, OptionKey, SelectionColor,
+    TerminalConfig, sanitize_new_tab_cwd,
 };
-use rune::{El, TextStyle, col, row, text};
+use rune::{El, KeyEvent, TextEdit, TextStyle, Tx, col, row, text};
+
+pub(super) const PRIMARY_SELECTION: &str = "Primary selection";
+pub(super) const SHIFT_MIDDLE_CLICK: &str = "Shift+middle-click paste";
 
 /// What the previews draw in: the colours panes draw in now, and the terminal's default
 /// text, cursor and a few of its palette's colours.
@@ -263,6 +267,69 @@ fn selection_color(index: usize) -> SelectionColor {
     SelectionColor::ALL[index.min(SelectionColor::ALL.len() - 1)]
 }
 
+fn scroll_speed_text(multiplier: f32) -> String {
+    let mut value = format!("{multiplier:.2}");
+    while value.ends_with('0') && !value.ends_with(".0") {
+        value.pop();
+    }
+    format!("{value}×")
+}
+
+fn scrolling(s: &Workspace) -> El {
+    let multiplier = s.settings.terminal.scroll_multiplier();
+    section(
+        "Scrolling",
+        [card([setting(
+            "Scroll speed",
+            "Speed multiplier for mouse-wheel and touchpad scrolling; a wheel notch is 3 lines at 1×.",
+            stepper(
+                "scroll-speed",
+                scroll_speed_text(multiplier),
+                |s, _| s.change_scroll_multiplier(-1),
+                |s, _| s.change_scroll_multiplier(1),
+            )
+            .label("Scroll speed".to_owned()),
+        )])],
+    )
+}
+
+/// The primary selection's switches, where the desktop has one: the paste over programs that
+/// track the mouse is offered while Primary selection is on.
+fn primary_selection(config: &TerminalConfig) -> Vec<El> {
+    use super::platform::selection::AVAILABLE;
+    if !AVAILABLE {
+        return Vec::new();
+    }
+    let mut rows = vec![setting(
+        PRIMARY_SELECTION,
+        "Selecting also sets the primary selection, and a middle-click pastes it.",
+        toggle(
+            "primary-selection",
+            PRIMARY_SELECTION,
+            config.primary_selection,
+            |c| &mut c.primary_selection,
+        ),
+    )];
+    if config.primary_selection {
+        rows.push(setting(
+            SHIFT_MIDDLE_CLICK,
+            "Shift+middle-click pastes even in a program that tracks the mouse.",
+            toggle(
+                "shift-middle-click-paste",
+                SHIFT_MIDDLE_CLICK,
+                config.shift_middle_click_paste,
+                |c| &mut c.shift_middle_click_paste,
+            ),
+        ));
+    } else {
+        super::settings_nav::index_row(
+            SHIFT_MIDDLE_CLICK,
+            "Available when Primary selection is on.",
+        );
+    }
+    rows
+}
+
 fn selection(s: &Workspace, inks: &Inks) -> El {
     let config = &s.settings.terminal;
     let mut sample = inks.sample(vec![vec![
@@ -302,19 +369,7 @@ fn selection(s: &Workspace, inks: &Inks) -> El {
                     ),
                 ]
                 .into_iter()
-                // A desktop without a primary selection is not offered the setting.
-                .chain(super::platform::selection::AVAILABLE.then(|| {
-                    setting(
-                        "Primary selection",
-                        "Selecting also sets the primary selection, and a middle-click pastes it.",
-                        toggle(
-                            "primary-selection",
-                            "Primary selection",
-                            config.primary_selection,
-                            |c| &mut c.primary_selection,
-                        ),
-                    )
-                }))
+                .chain(primary_selection(config))
                 .chain([
                     select_row(
                         "selection-foreground",
@@ -515,6 +570,65 @@ fn padding_card(s: &Workspace) -> El {
     }
 }
 
+fn tabs_section(s: &Workspace) -> El {
+    let config = &s.settings.terminal;
+    let custom_label = "Custom directory";
+    let custom_help =
+        "Absolute path on the tab's host (use Home directory for ~). Blank starts in home.";
+    let custom = if config.new_tab_cwd == NewTabCwd::Custom {
+        let mut field = rune_kit::TextInput::new(&s.new_tab_cwd_input)
+            .placeholder("/path/to/directory")
+            .label(custom_label)
+            .text_style(ui(13.))
+            .height(26.)
+            .width(Some(240.))
+            .on_edit(|s: &mut Workspace| &mut s.new_tab_cwd_input)
+            .on_change(|s: &mut Workspace, _| s.update_new_tab_cwd_path())
+            .on_submit(|s: &mut Workspace, _| s.commit_new_tab_cwd_path())
+            .on_key(|s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx| {
+                s.settings_key(ev, tx) || super::input::global_key(s, ev, tx)
+            });
+        if !s.new_tab_cwd_input.text.is_empty() {
+            field = field
+                .clear_button()
+                .on_action(|s: &mut Workspace, _| s.clear_new_tab_cwd_path());
+        }
+        Some(setting_wide(
+            custom_label,
+            custom_help,
+            field.build(palette().kit()).key("new-tab-cwd-path"),
+        ))
+    } else {
+        super::settings_nav::index_row(custom_label, custom_help);
+        None
+    };
+    section(
+        "Tabs",
+        [
+            card(
+                [select_row(
+                    "new-tab-cwd",
+                    "New tab working directory",
+                    "Where new tabs start.",
+                    &NewTabCwd::ALL.map(NewTabCwd::name),
+                    NewTabCwd::ALL
+                        .iter()
+                        .position(|mode| *mode == config.new_tab_cwd)
+                        .unwrap_or_default(),
+                    |s, i, _| {
+                        s.set_new_tab_cwd(NewTabCwd::ALL[i.min(NewTabCwd::ALL.len() - 1)]);
+                    },
+                )]
+                .into_iter()
+                .chain(custom),
+            ),
+            footnote(
+                "Applies to new tabs from shortcuts, menus and the + button. Pane splits still inherit the focused pane's directory.",
+            ),
+        ],
+    )
+}
+
 pub fn terminal(s: &Workspace) -> El {
     let inks = Inks::of(s);
     let shells = s.settings.hosts.iter().enumerate().map(|(i, host)| {
@@ -527,7 +641,7 @@ pub fn terminal(s: &Workspace) -> El {
             move |s, tx| s.perform(Intent::HostShell(i), tx),
         )
     });
-    page([
+    let mut settings = page([
         typography(s, &inks),
         section(
             "Layout",
@@ -569,6 +683,7 @@ pub fn terminal(s: &Workspace) -> El {
         ),
         cursor(s, &inks),
         keyboard(s),
+        scrolling(s),
         selection(s, &inks),
         section(
             "Default shell",
@@ -579,8 +694,38 @@ pub fn terminal(s: &Workspace) -> El {
                 ),
             ],
         ),
+        tabs_section(s),
         super::titles::titles(s),
-        section(
+    ]);
+    if super::platform::open::PORTAL_SUPPORTED {
+        use rex_rune::settings::terminal::AppLinks;
+        settings = settings.child(section(
+            "Links",
+            [
+                card([select_row(
+                    "links-open-apps",
+                    "Links that open apps",
+                    "",
+                    &AppLinks::ALL.map(AppLinks::name),
+                    AppLinks::ALL
+                        .iter()
+                        .position(|mode| *mode == s.settings.terminal.links_open_apps)
+                        .unwrap_or_default(),
+                    |s, i, _| {
+                        if let Some(&mode) = AppLinks::ALL.get(i) {
+                            s.settings.terminal.links_open_apps = mode;
+                            s.save();
+                        }
+                    },
+                )]),
+                footnote(
+                    "Any program can print a link such as ssh:// that opens an app on this computer. Web and mail links open directly. Local files always ask first.",
+                ),
+            ],
+        ));
+    }
+    settings
+        .child(section(
             "Path browser",
             [
                 card([setting(
@@ -600,9 +745,31 @@ pub fn terminal(s: &Workspace) -> El {
                     "Insert path and Go to directory remember paths per host, on this computer. Turning this off forgets them.",
                 ),
             ],
-        ),
-    ])
-    .gap(12.)
+        ))
+        .child(section(
+            "Permissions",
+            [
+                card([select_row(
+                    "clipboard-read-access",
+                    "Clipboard read access",
+                    "When a terminal program asks to read your clipboard (OSC 52).",
+                    &ClipboardReadAccess::ALL.map(ClipboardReadAccess::name),
+                    ClipboardReadAccess::ALL
+                        .iter()
+                        .position(|mode| *mode == s.settings.terminal.clipboard_read)
+                        .unwrap_or_default(),
+                    |s, i, tx| {
+                        if let Some(&mode) = ClipboardReadAccess::ALL.get(i) {
+                            s.set_clipboard_read_access(mode, tx);
+                        }
+                    },
+                )]),
+                footnote(
+                    "Applies only to the focused terminal pane you own in an active window. Background, unfocused and unowned panes are ignored. Primary selection reads (p) also require Primary selection to be enabled.",
+                ),
+            ],
+        ))
+        .gap(12.)
 }
 impl Workspace {
     pub fn set_show_recent_paths(&mut self, show: bool) {
@@ -614,6 +781,17 @@ impl Workspace {
             self.hide_recent_paths();
         }
         self.save();
+    }
+
+    pub fn set_clipboard_read_access(&mut self, mode: ClipboardReadAccess, tx: &mut Tx) {
+        if self.settings.terminal.clipboard_read != mode {
+            self.settings.terminal.clipboard_read = mode;
+            self.save();
+        }
+        if mode == ClipboardReadAccess::Deny {
+            self.revoke_in_flight_clipboard_replies();
+            self.dismiss_clipboard_read(Some(tx));
+        }
     }
 
     /// The cursor every terminal draws until its program asks for a shape of its own: saved,
@@ -636,5 +814,48 @@ impl Workspace {
             term.set_local_echo(mode);
         }
         self.save();
+    }
+
+    pub fn set_new_tab_cwd(&mut self, mode: NewTabCwd) {
+        self.settings.terminal.new_tab_cwd = mode;
+        if mode == NewTabCwd::Custom {
+            self.new_tab_cwd_input = TextEdit::new(&self.settings.terminal.new_tab_cwd_path);
+        }
+        self.save();
+    }
+
+    pub fn update_new_tab_cwd_path(&mut self) {
+        let next = sanitize_new_tab_cwd(&self.new_tab_cwd_input.text)
+            .unwrap_or_default()
+            .to_owned();
+        if self.settings.terminal.new_tab_cwd_path != next {
+            self.settings.terminal.new_tab_cwd_path = next;
+            self.save();
+        }
+    }
+
+    pub fn commit_new_tab_cwd_path(&mut self) {
+        let next = sanitize_new_tab_cwd(&self.new_tab_cwd_input.text)
+            .unwrap_or_default()
+            .to_owned();
+        let focused = self.new_tab_cwd_input.focused;
+        if self.new_tab_cwd_input.text != next {
+            self.new_tab_cwd_input = TextEdit::new(&next);
+            self.new_tab_cwd_input.focused = focused;
+        }
+        if self.settings.terminal.new_tab_cwd_path != next {
+            self.settings.terminal.new_tab_cwd_path = next;
+            self.save();
+        }
+    }
+
+    pub fn clear_new_tab_cwd_path(&mut self) {
+        let focused = self.new_tab_cwd_input.focused;
+        self.new_tab_cwd_input = TextEdit::new("");
+        self.new_tab_cwd_input.focused = focused;
+        if !self.settings.terminal.new_tab_cwd_path.is_empty() {
+            self.settings.terminal.new_tab_cwd_path.clear();
+            self.save();
+        }
     }
 }

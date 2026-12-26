@@ -23,6 +23,8 @@ pub(in crate::window) mod after_presented;
 pub(in crate::window) mod any_host;
 pub(in crate::window) mod app;
 pub(in crate::window) mod create;
+#[cfg(all(feature = "cpu-boot", unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(in crate::window) mod csd_shadow;
 pub(in crate::window) mod draw;
 pub(in crate::window) mod events;
 mod frame_apply;
@@ -236,6 +238,8 @@ pub(crate) struct Host {
     pub(in crate::window) shown: bool,
     /// Why the first window couldn't be created when this host won't stay alive without one.
     pub(in crate::window) startup_error: Option<String>,
+    /// Why GPU recovery gave this window up, once that finished the host (`finish_given_up`).
+    pub(in crate::window) gave_up: Option<String>,
     pub(in crate::window) started: bool,
     pub(in crate::window) clock: FrameClock,
     pub(in crate::window) idle: bool,

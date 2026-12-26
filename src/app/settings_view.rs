@@ -11,12 +11,12 @@ use super::{
         select_row_with_notes, setting, setting_wide, stepper, theme_popup, unavailable,
     },
     theme::*,
-    widgets::{Pill, glyph},
+    widgets::{Pill, glyph, offline_word},
     workspace::Workspace,
 };
 use rex_rune::settings::{
     NoticePosition, NotificationsConfig, PaneDensity, PaneHeader, TabPosition,
-    interface::{CloseConfirm, InterfaceConfig, ToolbarBehavior, UndoClose},
+    interface::{AnimationStyle, CloseConfirm, InterfaceConfig, ToolbarBehavior, UndoClose},
     workspaces::MAX_WORKSPACES,
 };
 use rune::{El, KeyEvent, PointerButton, ScrollPos, ScrollSpec, Tx, col, el, row, text};
@@ -31,6 +31,12 @@ const PANE_HEADERS: [PaneHeader; 4] = [
     PaneHeader::Always,
     PaneHeader::OnHover,
     PaneHeader::Hidden,
+];
+
+const ANIMATIONS: [AnimationStyle; 3] = [
+    AnimationStyle::Snappy,
+    AnimationStyle::Natural,
+    AnimationStyle::Off,
 ];
 
 const TOOLBARS: [ToolbarBehavior; 3] = [
@@ -208,6 +214,9 @@ fn appearance(s: &Workspace, percent: i32) -> El {
                 "Available when Background opacity is below 100%.",
             );
         }
+        if super::platform::chrome::blur::BLUR_WINDOW {
+            rows.extend(background_blur(s, opaque));
+        }
     }
     let dirs = rex_rune::platform::dirs::themes_dir_for(&s.settings_path);
     let folder = super::downloads::tilde_in(&dirs, Some(&rex_rune::platform::dirs::home()));
@@ -230,6 +239,36 @@ fn appearance(s: &Workspace, percent: i32) -> El {
     section("Appearance", [card(rows), note])
 }
 
+/// Background blur (#456), after Background opacity for coloured cells: a switch where the
+/// desktop blurs on request, the same switch dimmed with the reason everywhere else. The
+/// saved value is never changed by the desktop's state, so one file serves two sessions.
+fn background_blur(s: &Workspace, opaque: bool) -> Option<El> {
+    const LABEL: &str = "Background blur";
+    if opaque {
+        super::settings_nav::index_row(LABEL, "Available when Background opacity is below 100%.");
+        return None;
+    }
+    let state = s.blur_state();
+    let sentence = state.sentence();
+    let available = state == super::platform::chrome::blur::Blur::OnOff;
+    let switch = Switch::new(s.background_blur_on())
+        .flat()
+        .label(LABEL)
+        .hide_label()
+        .disabled(!available)
+        .on_toggle_tx(|s: &mut Workspace, tx: &mut Tx| s.toggle_background_blur(tx))
+        .build(palette().kit())
+        .append_control_description(sentence)
+        .key("background-blur");
+    // The kit dims a disabled switch and takes it out of the Tab order.
+    let switch = if available {
+        switch
+    } else {
+        switch.help(sentence.to_owned())
+    };
+    Some(setting(LABEL, sentence, switch))
+}
+
 fn interface(s: &Workspace) -> El {
     let palette = palette();
     let k = palette.kit();
@@ -250,6 +289,7 @@ fn interface(s: &Workspace) -> El {
     };
     page([
         appearance(s, percent),
+        super::app_icon::picker(s, row_room(s)),
         section(
             "Toolbar",
             [
@@ -404,6 +444,29 @@ fn interface(s: &Workspace) -> El {
             ],
         ),
         section(
+            "Animation",
+            [card([setting_wide(
+                "Animation style",
+                "Natural eases in more gradually. Off keeps only brief fades.",
+                segmented_fixed(
+                    "animation-style",
+                    (3. * each).min(row_room(s)),
+                    &[
+                        Segment::new("Snappy"),
+                        Segment::new("Natural"),
+                        Segment::new("Off"),
+                    ],
+                    ANIMATIONS
+                        .iter()
+                        .position(|style| *style == s.settings.interface.animation),
+                    |s, i, _| {
+                        s.settings.interface.animation = ANIMATIONS[i];
+                        s.save();
+                    },
+                ),
+            )])],
+        ),
+        section(
             "Sidebar and tabs",
             [card([
                 setting(
@@ -451,6 +514,38 @@ fn interface(s: &Workspace) -> El {
                         .key("sidebar-tree"),
                 ),
                 setting(
+                    "Keep tabs in toolbar",
+                    "Show the current session's tabs above the terminal when Tab position is Sidebar or By state.",
+                    Switch::new(s.settings.interface.keep_tabs_in_toolbar)
+                        .flat()
+                        .label("Keep tabs in toolbar")
+                        .hide_label()
+                        .on_toggle(|s: &mut Workspace| {
+                            s.cancel_rearrange();
+                            s.settings.interface.keep_tabs_in_toolbar =
+                                !s.settings.interface.keep_tabs_in_toolbar;
+                            s.reveal_tab_again = true;
+                            s.save();
+                        })
+                        .build(k)
+                        .key("keep-tabs-in-toolbar"),
+                ),
+                setting(
+                    "Wrap tab navigation",
+                    "Next tab and Previous tab wrap at the ends of the current session.",
+                    Switch::new(s.settings.interface.wrap_tab_navigation)
+                        .flat()
+                        .label("Wrap tab navigation")
+                        .hide_label()
+                        .on_toggle(|s: &mut Workspace| {
+                            s.settings.interface.wrap_tab_navigation =
+                                !s.settings.interface.wrap_tab_navigation;
+                            s.save();
+                        })
+                        .build(k)
+                        .key("wrap-tab-navigation"),
+                ),
+                setting(
                     "Show tab icons",
                     "0–5 distinct programs; focused pane first.",
                     stepper(
@@ -485,6 +580,29 @@ fn interface(s: &Workspace) -> El {
                         ][i];
                         s.save();
                     },
+                ),
+                setting(
+                    "Full-colour tab icons",
+                    if s.settings.interface.tab_icon_count == 0 {
+                        "No icons are shown while Show tab icons is 0."
+                    } else if s.settings.interface.tab_icon_color
+                        == rex_rune::settings::interface::TabIconColor::Never
+                    {
+                        "Coloured icons draw each program's full-colour tile once Use colour for tab icons is on."
+                    } else {
+                        "Coloured icons draw each program's full-colour tile instead of a tinted glyph."
+                    },
+                    Switch::new(s.settings.interface.tab_icon_tiles)
+                        .flat()
+                        .label("Full-colour tab icons")
+                        .hide_label()
+                        .on_toggle(|s: &mut Workspace| {
+                            s.settings.interface.tab_icon_tiles =
+                                !s.settings.interface.tab_icon_tiles;
+                            s.save();
+                        })
+                        .build(k)
+                        .key("tab-icon-tiles"),
                 ),
                 super::tab_icons::preview(s),
                 setting(
@@ -860,7 +978,9 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
     if !connected {
         actions = actions
             .child(
-                text("Offline")
+                text(offline_word(&s.hosts[i].model, "Offline"))
+                    .key(format!("host-offline:{i}"))
+                    .help(s.hosts[i].model.status_line())
                     .font(medium(12.))
                     .color(rgb(warning_on_tint())),
             )

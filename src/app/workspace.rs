@@ -11,8 +11,9 @@ use super::{
 };
 use rex_rune::{
     connection::{
-        Command, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HostModel, HumanClose, NewSession,
-        Options, OwnMode,
+        AutoRetry, Command, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HostModel, HumanClose,
+        NewSession, Options, OwnMode,
+        block_ui::BlockUiExt,
         quiet_close::{self, Closing},
         session_close::{self, Blocks},
     },
@@ -20,7 +21,13 @@ use rex_rune::{
     platform::local::{default_socket_endpoint, env_endpoint},
     settings::{
         Host, HostFilter, NoticePosition, Settings, TabPosition, TerminalThemeChoice,
-        endpoint_label, interface::CloseConfirm, local_host_label, terminal::OptionSides,
+        endpoint_label,
+        interface::CloseConfirm,
+        local_host_label,
+        terminal::{
+            DEFAULT_SCROLL_MULTIPLIER, OptionSides, SCROLL_MULTIPLIER_RANGE,
+            SCROLL_MULTIPLIER_STEP, normalize_scroll_multiplier,
+        },
         validate_host,
     },
     terminal_theme::{TerminalTheme, ThemeDirs, ThemeInfo},
@@ -43,6 +50,7 @@ pub struct HostState {
     pub id: HostId,
     pub connection: HostConnection,
     pub model: HostModel,
+    pub(super) pane_results: super::activity_sidebar::Results,
     pub worker_selected: Option<String>,
     /// The sessions this host's worker was last told to load views of.
     pub prefetch: HashSet<String>,
@@ -52,6 +60,31 @@ pub struct HostState {
     pub(super) session_close_checks: HashSet<String>,
     /// Remote URL budget for this saved host, retained across connection epochs.
     pub(super) url_opens: super::remote::UrlOpenRate,
+}
+
+/// The host update arrives after the input that requested it. Give tab highlights
+/// and pane layout changes an animation cause, leaving attachment and drag instant.
+fn animate_host_change(old: &HostModel, new: &HostModel) -> bool {
+    if !old.connected
+        || !new.connected
+        || old.connection_epoch != new.connection_epoch
+        || old.selected != new.selected
+    {
+        return false;
+    }
+    let (Some(a), Some(b)) = (old.window(), new.window()) else {
+        return false;
+    };
+    a.window_id.is_some()
+        && b.window_id.is_some()
+        && (a.window_id != b.window_id
+            || a.zoomed_block_id != b.zoomed_block_id
+            || a.tiled_zoomed_block_id != b.tiled_zoomed_block_id
+            || a.layers.len() != b.layers.len()
+            || a.layers
+                .iter()
+                .zip(&b.layers)
+                .any(|(l, r)| l.state != r.state || l.blocks.len() != r.blocks.len()))
 }
 
 /// How a close is sent. The default is how a confirmed close, or one under Never, always
@@ -97,7 +130,6 @@ pub struct Notice {
 }
 
 pub struct Workspace {
-    pub logo: Option<rune::Image>,
     pub images: Option<rune::ImageCache>,
     pub options: Options,
     pub settings: Settings,
@@ -107,6 +139,8 @@ pub struct Workspace {
     /// so the next plain launch, and other windows, do not reopen that launch's session.
     launch_endpoint: Option<String>,
     pub settings_path: PathBuf,
+    /// Where the window state goes (`Settings::state_path_for`), apart from the preferences.
+    pub state_path: PathBuf,
     /// Tests: the private folder this window's settings file lives in, removed with the
     /// window. A relaunch on the same path borrows the first window's folder and owns none.
     #[cfg(test)]
@@ -117,9 +151,15 @@ pub struct Workspace {
     pub slot_drag: Option<super::slots::SlotDrag>,
     pub remote_dispatch: Option<HostId>,
     pub terminals: HashMap<(HostId, String), Term>,
+    /// Last non-precise ticked wheel event's `(time, points per tick)`, for recovering whole
+    /// notches Rune reclassifies precise after a fractional tick run. Window-scoped because
+    /// Rune's wheel precision lock is window-scoped.
+    pub(super) last_ticked_wheel: Option<(f64, f32)>,
     pub panel: Option<Panel>,
+    pub clipboard_read: super::clipboard_read::State,
     pub(super) ports_watch: Option<super::ports::Watch>,
     pub(super) program_resume_watch: Option<super::program_resume::Watch>,
+    pub(super) pairing_watch: Option<(HostId, u64)>,
     pub notices: Vec<Notice>,
     next_notice: u64,
     zoom_notice: Option<u64>,
@@ -135,6 +175,9 @@ pub struct Workspace {
     pub keymap_generation: u64,
     /// This computer's Rex config layered over other hosts' sessions; see `home.rs`.
     pub home: super::home::Home,
+    /// The relay this computer's Rex server offers to saved tailnet hosts, while it may
+    /// connect out through its Tailscale node; see `tailnet_relay.rs`.
+    pub tailnet_relay: super::tailnet_relay::Relay,
     /// Shortcut hints derived from one effective keymap, rebuilt when its identity changes.
     shortcut_cache: std::cell::RefCell<Option<super::keycaps::Cache>>,
     pub navigation: super::navigation::History,
@@ -154,8 +197,17 @@ pub struct Workspace {
     pub next_fetch_id: u64,
     /// Panes this window has taken size ownership of since it last came forward.
     pub claimed: HashSet<(HostId, String)>,
+    /// Tabs `(host, session, window_id)` this window has already claimed in the current focus
+    /// period, tracked independently of cached views so a reconnect does not re-claim them.
+    pub claimed_tabs: HashSet<(HostId, String, String)>,
+    /// Unanswered claims sent on the current connection epoch, for panes whose terminal
+    /// arrives after the claim.
+    pub claims_sent: HashMap<(HostId, String), super::term::PendingClaim>,
     pub handle: AppHandle<Workspace>,
     pub window_focused: bool,
+    /// Monotonic counter incremented on every `window_focus` transition, mirrored to host
+    /// workers via `WindowFocus` so a queued `Navigate` observes blur before claiming.
+    pub focus_generation: u64,
     /// Whether Rex draws the window's frame (`platform::chrome`): its own window buttons and
     /// resize bands. Headless tests draw it on every platform unless they turn it off.
     pub own_frame: bool,
@@ -173,10 +225,16 @@ pub struct Workspace {
     /// (`platform::chrome::composited`), as last asked. Only Rounded window corners and
     /// Background opacity read it.
     pub window_composited: bool,
+    /// Whether Rune can ask this desktop for blur behind the window
+    /// (`Cx::window_backdrop_supported`), as `view` last read it. Rune rebuilds the view when
+    /// the compositor grants or revokes it.
+    pub blur_offered: std::cell::Cell<bool>,
     /// The blink of the cursor that has the keyboard, steady unless Blink speed is set.
     pub cursor_blink: super::cursor_blink::CursorBlink,
     /// The Blink cycle field on the Terminal page, shown under Custom.
     pub blink_cycle_input: rune_kit::NumberFieldState,
+    /// The custom new-tab working directory field on the Terminal page, shown under Custom.
+    pub new_tab_cwd_input: TextEdit,
     /// The window buttons pressed, in order.
     #[cfg(test)]
     pub window_presses: Vec<super::platform::chrome::buttons::Button>,
@@ -228,12 +286,13 @@ pub struct Workspace {
     pub opened_links: Vec<String>,
     #[cfg(test)]
     pub(super) url_opener_result: Option<fn() -> Result<(), super::platform::open::LaunchUrlError>>,
-    /// (active tab and its place, pane width, sidebar open, chips in the bar, what the window
+    /// (active tab positions, pane width, sidebar open, chips in the bar, what the window
     /// buttons take of the bar's two ends) when the active tab was last revealed.
-    pub last_tab: (Option<(String, usize)>, i32, bool, u8, [i32; 2]),
+    pub last_tab: (super::tabs::TabPlaces, i32, bool, u8, [i32; 2]),
     pub reveal_tab_again: bool,
     pub tab_strip: TabStrip,
     pub sidebar_fx: ScrollFx,
+    pub(super) followed_activity: Option<(String, [usize; 3], bool)>,
     pub switcher_fx: ScrollFx,
     /// The Settings page's scroll thumb.
     pub settings_fx: ScrollFx,
@@ -291,6 +350,10 @@ pub struct Workspace {
     pub downloads: super::downloads::Downloads,
     /// Arrival-ordered `rex.ui` prompt queue and modal drafts (kept outside `Panel`).
     pub prompts: super::prompts::PromptStore,
+    /// `rex://session` links this window opens; see `session_link.rs`.
+    pub links: super::session_link::Links,
+    /// The setup view a first launch shows instead of a connection failure; see `first_run.rs`.
+    pub first_run: super::first_run::FirstRun,
 }
 
 /// Each horizontal strip owns its measurements and scroll position. Compare
@@ -338,7 +401,7 @@ impl Workspace {
             handle,
             terminal_family,
             env_endpoint().as_deref(),
-            Self::connect_host,
+            Self::launch_host,
         )
     }
 
@@ -354,15 +417,35 @@ impl Workspace {
         let mut fonts = super::font_picker::FontState::new(&options, &settings);
         fonts.terminal = terminal_family;
         let launch_background_opacity = options.background_opacity;
+        // A link names a saved host or none: neither REX_SERVER nor the link adds one.
+        let link = options.session_link.clone();
+        let raw_env_endpoint = env_endpoint;
+        let env_endpoint = env_endpoint.filter(|_| link.is_none());
+        let link_host = link.as_ref().map(|link| {
+            super::session_link::resolve(link, settings.hosts.iter().map(|h| h.endpoint.as_str()))
+        });
+        let link_index = link_host.and_then(Result::ok);
         let explicit_endpoint = options.endpoint.as_deref().or(env_endpoint);
-        let explicit_launch =
-            explicit_endpoint.is_some() || options.session.is_some() || options.creates_session();
+        let explicit_launch = explicit_endpoint.is_some()
+            || options.session.is_some()
+            || options.block.is_some()
+            || options.creates_session()
+            || link_index.is_some();
         let local = default_socket_endpoint();
         let added_endpoint = match explicit_endpoint {
             Some(ep) if !settings.hosts.iter().any(|h| h.endpoint == ep) => Some(ep.to_owned()),
             _ if settings.hosts.is_empty() => Some(local.clone()),
             _ => None,
         };
+        // A host named only for this launch is not one the person saved: it never dials through
+        // this computer's Tailscale or offers it. Without `hosts` in the settings file, the
+        // default host list is `REX_SERVER`'s, so neither it nor the named host is saved.
+        let launch_only: Vec<String> = explicit_endpoint
+            .filter(|_| added_endpoint.is_some() || !settings.hosts_read)
+            .into_iter()
+            .chain(raw_env_endpoint.filter(|_| !settings.hosts_read))
+            .map(str::to_owned)
+            .collect();
         if let Some(endpoint) = added_endpoint {
             settings.hosts.push(Host {
                 label: if endpoint == local || env_endpoint == Some(endpoint.as_str()) {
@@ -373,14 +456,26 @@ impl Workspace {
                 endpoint,
                 remote_control: false,
                 prompts: true,
+                pause_retries: false,
                 collapsed: false,
                 shell: None,
                 shared: None,
             });
         }
+        // Nothing named at launch and nothing chosen yet: the setup view may show.
+        let first_run = super::first_run::FirstRun::new(
+            // An earlier launch may have saved window state and no settings file yet.
+            ((settings.fresh_install
+                && settings.sessions.is_empty()
+                && settings.workspaces.is_empty())
+                || settings.only_builtin_local_host())
+                && !explicit_launch
+                && env_endpoint.is_none()
+                && options.session_link.is_none(),
+        );
         let wanted = explicit_endpoint.or(settings.last_host.as_deref());
-        let active = wanted
-            .and_then(|e| settings.hosts.iter().position(|h| h.endpoint == e))
+        let active = link_index
+            .or_else(|| wanted.and_then(|e| settings.hosts.iter().position(|h| h.endpoint == e)))
             .unwrap_or(0);
         if let Some(size) = options.font_size {
             settings.font_size = size;
@@ -402,7 +497,7 @@ impl Workspace {
         settings.sidebar_width = sidebar.width();
         settings.sidebar_open = sidebar.is_open();
         settings
-            .rebase(&["last_host", "sidebar_width", "sidebar_open"])
+            .rebase_state(&["last_host", "sidebar_width", "sidebar_open"])
             .ok();
         // A theme that can't be read leaves the setting alone: it applies again once its
         // file is back.
@@ -410,7 +505,7 @@ impl Workspace {
         let chrome = ChromeState::new(&settings, &path, &theme_dirs);
         set_palette(chrome.palette.clone());
         handle.set_color_scheme(native_scheme(
-            settings.match_system_appearance,
+            chrome.native_follows(&settings),
             &chrome.palette,
         ));
         let (term_theme, theme_error) = if chrome.waiting_for_system(&settings)
@@ -428,22 +523,26 @@ impl Workspace {
             }
         };
         let local_keymap = super::recorder::local_keymap(&settings);
+        let new_tab_cwd_input = TextEdit::new(&settings.terminal.new_tab_cwd_path);
         let mut this = Self {
-            logo: None,
             images: None,
             options,
             settings,
             force_close_confirmation: false,
             launch_endpoint: None,
+            state_path: Settings::state_path_for(&path),
             settings_path: path,
             #[cfg(test)]
             test_folder: None,
             hosts: Vec::new(),
             active,
             terminals: HashMap::new(),
+            last_ticked_wheel: None,
             panel: None,
+            clipboard_read: Default::default(),
             ports_watch: None,
             program_resume_watch: None,
+            pairing_watch: None,
             notices: Vec::new(),
             next_notice: 0,
             zoom_notice: None,
@@ -456,6 +555,7 @@ impl Workspace {
             local_keymap,
             keymap_generation: 0,
             home: Default::default(),
+            tailnet_relay: super::tailnet_relay::Relay::new(launch_only),
             shortcut_cache: Default::default(),
             navigation: Default::default(),
             pending_pin: None,
@@ -467,17 +567,22 @@ impl Workspace {
             remote_mutes: Vec::new(),
             next_fetch_id: 0,
             claimed: HashSet::new(),
+            claimed_tabs: HashSet::new(),
+            claims_sent: HashMap::new(),
             handle,
             // Rune reports an already focused window at creation, but a background
             // window can receive no focus event at all until it comes forward.
             window_focused: false,
+            focus_generation: 0,
             own_frame: cfg!(test) || super::platform::chrome::OWN_FRAME,
             window_buttons: Default::default(),
             window_state: Default::default(),
             undo_until: HashMap::new(),
             window_composited: true,
+            blur_offered: Default::default(),
             cursor_blink: Default::default(),
             blink_cycle_input: Default::default(),
+            new_tab_cwd_input,
             #[cfg(test)]
             window_presses: Vec::new(),
             unified_title: !cfg!(test) && super::platform::chrome::UNIFIED,
@@ -507,10 +612,11 @@ impl Workspace {
             opened_links: Vec::new(),
             #[cfg(test)]
             url_opener_result: None,
-            last_tab: (None, 0, false, 0, [0; 2]),
+            last_tab: ([None, None], 0, false, 0, [0; 2]),
             reveal_tab_again: false,
             tab_strip: TabStrip::default(),
             sidebar_fx: ScrollFx::default(),
+            followed_activity: None,
             switcher_fx: ScrollFx::default(),
             settings_fx: ScrollFx::default(),
             shortcut_filter: TextEdit::new(""),
@@ -555,6 +661,8 @@ impl Workspace {
             restart: Default::default(),
             downloads: Default::default(),
             prompts: Default::default(),
+            links: Default::default(),
+            first_run,
         };
         // A window that opens with its default buttons has no change of theirs to reveal a
         // tab for.
@@ -599,13 +707,25 @@ impl Workspace {
                 .get(this.active)
                 .map(|h| h.endpoint.clone());
         }
+        this.links.launch = link_index.zip(link);
         for index in 0..this.settings.hosts.len() {
             connect(&mut this, index, explicit_launch);
+        }
+        this.arm_launch_link();
+        if let Some(Err(why)) = link_host {
+            this.warn(why);
         }
         if !explicit_launch {
             this.restore_last_workspace();
         }
         this
+    }
+
+    /// A launch connects every saved host, except that one with paused retries (#506) waits
+    /// for Retry unless it is the host in front.
+    pub(super) fn launch_host(&mut self, index: usize, explicit: bool) {
+        let state = self.spawn_host_with(index, explicit, index != self.active);
+        self.hosts.push(state);
     }
 
     pub(super) fn connect_host(&mut self, index: usize, explicit: bool) {
@@ -615,6 +735,12 @@ impl Workspace {
 
     pub(super) fn startup_session(&self, index: usize, explicit: bool) -> StartupSession {
         let host = &self.settings.hosts[index];
+        if let Some((_, link)) = self.links.launch.as_ref().filter(|(i, _)| *i == index) {
+            return StartupSession {
+                preferred: Some(link.session.clone()),
+                create: None,
+            };
+        }
         if explicit && index == self.active {
             StartupSession {
                 preferred: self.options.session.clone(),
@@ -630,6 +756,17 @@ impl Workspace {
 
     /// A connection to saved host `index` under a fresh id, with its wake thread.
     pub(super) fn spawn_host(&mut self, index: usize, explicit: bool) -> HostState {
+        self.spawn_host_with(index, explicit, false)
+    }
+
+    /// [`Self::spawn_host`]; `unasked` when no person asked for this connection, which a host
+    /// with paused retries then leaves to Retry.
+    pub(super) fn spawn_host_with(
+        &mut self,
+        index: usize,
+        explicit: bool,
+        unasked: bool,
+    ) -> HostState {
         let host = &self.settings.hosts[index];
         let watch_shared = self.settings.sync_shared_hosts && self.is_shared_source(index);
         let cli = explicit && index == self.active;
@@ -644,7 +781,14 @@ impl Workspace {
             self.settings.client_label(),
             self.ssh_agent_socket(),
             host.prompts,
+            self.tailnet_relay.dial_for(&host.endpoint),
+            match (host.pauses_retries(), unasked) {
+                (false, _) => AutoRetry::On,
+                (true, false) => AutoRetry::Paused,
+                (true, true) => AutoRetry::PausedUntilAsked,
+            },
         );
+        connection.set_window_focus(self.window_focused, self.focus_generation);
         let _ = connection
             .commands
             .send(HostCommand::Keymap(Box::new(self.keymap_declaration())));
@@ -673,6 +817,7 @@ impl Workspace {
             id,
             connection,
             worker_selected: model.selected.clone(),
+            pane_results: Default::default(),
             model,
             prefetch: HashSet::new(),
             keymap_notices: HashSet::new(),
@@ -684,6 +829,7 @@ impl Workspace {
     /// Forget a host's terminals and claims; dropping its `HostState` shuts its worker down.
     pub(super) fn forget_host(&mut self, state: HostState) {
         let id = state.id;
+        self.tailnet_relay.forget(id);
         if self.downloads.dragging.is_some_and(|(host, _)| host == id) {
             self.downloads.dragging = None;
         }
@@ -695,6 +841,8 @@ impl Workspace {
         }
         self.terminals.retain(|(host, _), _| *host != id);
         self.claimed.retain(|(host, _)| *host != id);
+        self.claimed_tabs.retain(|(host, _, _)| *host != id);
+        self.claims_sent.retain(|(host, _), _| *host != id);
         self.tab_states.retain(|(host, _), _| *host != id);
         self.unseen_done.retain(|(host, _)| *host != id);
         self.unseen_bells.retain(|(host, _)| *host != id);
@@ -702,6 +850,7 @@ impl Workspace {
         self.shared_hosts.last_reconciled.remove(&id);
         self.shared_hosts.last_host_id.remove(&id);
         self.forget_host_prompts(id);
+        self.forget_host_clipboard_read(id);
         self.sync_presence();
     }
 
@@ -825,6 +974,67 @@ impl Workspace {
         self.save();
     }
 
+    /// Pause or resume automatic retries for a saved `ssh://` host. Local to this client.
+    pub(super) fn set_pause_retries(&mut self, index: usize, pause: bool) {
+        let Some(host) = self.settings.hosts.get_mut(index) else {
+            return;
+        };
+        if host.pause_retries == pause {
+            return;
+        }
+        host.pause_retries = pause;
+        self.send(index, HostCommand::PauseRetries(pause));
+        self.save();
+    }
+
+    /// Move a saved host to where host `onto` is, the hosts between them closing up. The order
+    /// is this client's: it is saved here, and no server hears of it.
+    pub(super) fn move_host(&mut self, host: HostId, onto: HostId, tx: &mut Tx) {
+        let (Some(from), Some(to)) = (self.host_index(host), self.host_index(onto)) else {
+            return;
+        };
+        if from == to {
+            return;
+        }
+        // Menus, dialogs and drags name hosts by position, which is about to shift.
+        self.cancel_rearrange();
+        if self
+            .panel
+            .as_ref()
+            .is_some_and(|p| !matches!(p.kind, PanelKind::Settings))
+        {
+            self.close_panel(tx);
+        }
+        self.drag = None;
+        self.layer_drag = None;
+        let active = self.hosts[self.active].id;
+        // Saved hosts and their connections are one list in two parts.
+        let state = self.hosts.remove(from);
+        self.hosts.insert(to, state);
+        let saved = self.settings.hosts.remove(from);
+        self.settings.hosts.insert(to, saved);
+        self.active = self.host_index(active).expect("the active host stays");
+        self.save();
+        // Rows are keyed by position: a host's row shows another host's at once, without
+        // easing between the two.
+        tx.instant();
+    }
+
+    /// The host **Move up** (`-1`) or **Move down** (`1`) puts `host` past: the next one the
+    /// sidebar lists that way, so one step is always one step on screen. Commands can also move
+    /// a connected host while Activity's Machines leaves it out, past those the filter shows.
+    pub(super) fn host_beside(&self, host: usize, delta: isize) -> Option<HostId> {
+        let mut listed = self.sidebar_hosts();
+        if !listed.contains(&host) {
+            listed = (0..self.hosts.len())
+                .filter(|&i| self.host_visible_in_sidebar(i))
+                .collect();
+        }
+        let at = listed.iter().position(|i| *i == host)?;
+        let beside = listed.get(at.checked_add_signed(delta)?)?;
+        Some(self.hosts[*beside].id)
+    }
+
     pub fn host_index(&self, id: HostId) -> Option<usize> {
         self.hosts.iter().position(|h| h.id == id)
     }
@@ -838,6 +1048,7 @@ impl Workspace {
     pub fn sync_host(&mut self, id: HostId, tx: &mut Tx) {
         if let Some(index) = self.host_index(id) {
             self.sync(index, tx);
+            self.settle_session_link(tx);
         }
     }
 
@@ -845,7 +1056,10 @@ impl Workspace {
         let activity_selection = self.activity_selection();
         let id = self.hosts[index].id;
         let old_session = self.hosts[index].model.selected.clone();
+        let old_epoch = self.hosts[index].model.connection_epoch;
         let config_reloads;
+        let bring_up_claimed;
+        let claim_results;
         let (
             mut model,
             notices,
@@ -857,6 +1071,7 @@ impl Workspace {
             shared_writes,
             view_fetches,
             session_close_checks,
+            auto_close,
         ) = {
             let mut shared = self.hosts[index]
                 .connection
@@ -880,7 +1095,10 @@ impl Workspace {
             let shared_writes = std::mem::take(&mut shared.shared_writes);
             let view_fetches = std::mem::take(&mut shared.view_fetches);
             let session_close_checks = std::mem::take(&mut shared.session_close_checks);
+            let auto_close = shared.auto_close.take();
             config_reloads = std::mem::take(&mut shared.config_reloads);
+            bring_up_claimed = std::mem::take(&mut shared.bring_up_claimed);
+            claim_results = std::mem::take(&mut shared.claim_results);
             let mut cloned = shared.clone();
             cloned.prompt_events.clear();
             (
@@ -894,8 +1112,68 @@ impl Workspace {
                 shared_writes,
                 view_fetches,
                 session_close_checks,
+                auto_close,
             )
         };
+        if !model.connected || model.connection_epoch != old_epoch {
+            self.claims_sent.retain(|(host, _), c| {
+                *host != id || (model.connected && c.epoch == model.connection_epoch)
+            });
+            for ((host, _), term) in self.terminals.iter_mut() {
+                if *host == id
+                    && (!model.connected
+                        || term
+                            .pending_claim
+                            .is_some_and(|c| c.epoch != model.connection_epoch))
+                {
+                    term.pending_claim = None;
+                }
+            }
+        }
+        if self.window_focused {
+            for claim in bring_up_claimed {
+                if claim.epoch == model.connection_epoch
+                    && claim
+                        .focus_generation
+                        .is_none_or(|g| g == self.focus_generation)
+                {
+                    for block in claim.blocks {
+                        self.claimed.insert((id, block));
+                    }
+                    if let Some(window) = claim.window {
+                        self.claimed_tabs.insert((id, claim.session, window));
+                    }
+                }
+            }
+        }
+        for result in claim_results {
+            if !model.connected || result.epoch != model.connection_epoch {
+                continue;
+            }
+            match result.outcome {
+                rex_rune::connection::ClaimOutcome::Answered
+                | rex_rune::connection::ClaimOutcome::Refused => {
+                    for block in &result.blocks {
+                        let key = (id, block.clone());
+                        if self
+                            .claims_sent
+                            .get(&key)
+                            .is_some_and(|c| c.epoch == result.epoch)
+                        {
+                            self.claims_sent.remove(&key);
+                        }
+                        if let Some(term) = self.terminals.get_mut(&key)
+                            && term.pending_claim.is_some_and(|c| c.epoch == result.epoch)
+                        {
+                            term.pending_claim = None;
+                        }
+                    }
+                }
+                rex_rune::connection::ClaimOutcome::Pending => {
+                    self.note_claims(id, result.epoch, &result.blocks);
+                }
+            }
+        }
         for outcome in config_reloads {
             self.config_reload_ended(index, outcome);
         }
@@ -907,6 +1185,8 @@ impl Workspace {
             if self.terminals.get(&key).is_none_or(|term| {
                 !std::sync::Arc::ptr_eq(&term.connection.model, &connection.model)
             }) {
+                // A restored block may reuse its ID, but never inherits a held key.
+                self.forwarded.retain(|_, held| held.pane != key);
                 let receiver = connection.wake.clone();
                 let handle = self.handle.clone();
                 let wake_key = key.clone();
@@ -920,14 +1200,42 @@ impl Workspace {
                     })
                     .expect("terminal wake thread");
                 let mut term = Term::new(connection.clone());
+                let (opening, connected, owner) = {
+                    let m = connection.model.lock().expect("terminal model");
+                    (m.opening, m.connected, m.owner)
+                };
+                if connected || owner {
+                    self.claims_sent.remove(&key);
+                } else if opening
+                    && let Some(claim) = self.claims_sent.get(&key).copied()
+                    && !claim.answered
+                    && claim.epoch == model.connection_epoch
+                {
+                    term.pending_claim = Some(claim);
+                }
                 term.set_cursor_style(self.settings.terminal.cursor_style.shape());
                 term.set_local_echo(self.settings.terminal.local_echo);
                 term.cache_images(self.images.as_ref());
                 self.terminals.insert(key, term);
+            } else if connection.model.lock().expect("terminal model").connected {
+                // Once the pane goes live, no future Term recreation needs the pre-open entry.
+                self.claims_sent.remove(&key);
             }
         }
         self.terminals
             .retain(|(host, block), _| *host != id || model.terminals.contains_key(block));
+        // Forget pending claims for blocks that closed or vanished from this host's views.
+        self.claims_sent.retain(|(host, block), _| {
+            *host != id
+                || model.terminals.contains_key(block)
+                || model.views.values().any(|v| {
+                    v.windows
+                        .iter()
+                        .flat_map(|w| &w.layers)
+                        .flat_map(|l| &l.blocks)
+                        .any(|b| b.block_id.as_deref() == Some(block.as_str()))
+                })
+        });
         let endpoint = &self.settings.hosts[index].endpoint;
         let remembers = self.launch_endpoint.as_ref() != Some(endpoint);
         let changed_session =
@@ -991,6 +1299,7 @@ impl Workspace {
             }
         }
         if !model.connected || model.connection_epoch != self.hosts[index].model.connection_epoch {
+            self.forwarded.retain(|_, held| held.pane.0 != id);
             self.hosts[index].session_close_checks.clear();
             if self.slots.in_workspace() {
                 self.claimed.retain(|(host, _)| *host != id);
@@ -1001,10 +1310,17 @@ impl Workspace {
             && (old_session != model.selected
                 || self.hosts[index].model.foreground_window != model.foreground_window)
         {
-            self.forwarded.clear();
             self.bindings.sequence.clear();
         }
+        if model.connected {
+            // Once connected, a later drop is a failure to show.
+            self.end_first_run();
+        }
+        if index == self.active && animate_host_change(&self.hosts[index].model, &model) {
+            tx.animated();
+        }
         self.hosts[index].model = model;
+        self.publish_tailnet_relay();
         // Any host's keymap can change the map in effect on screen: this computer's is
         // layered over the others'.
         self.sync_merged();
@@ -1029,6 +1345,10 @@ impl Workspace {
         }
         self.reconcile_copy_mode();
         self.reconcile_focus_history(index, tx);
+        self.reconcile_clipboard_read(tx);
+        if let Some(request) = auto_close {
+            self.finish_auto_close(index, request);
+        }
         for reply in session_close_checks {
             self.finish_session_close_check(index, reply, tx);
         }
@@ -1160,6 +1480,8 @@ impl Workspace {
             return;
         };
         self.sync_shared_hosts(index, tx);
+        // A shared row linked to or unlinked from this computer's socket changes who offers it.
+        self.publish_tailnet_relay();
         let Some(index) = self.host_index(id) else {
             return;
         };
@@ -1168,13 +1490,20 @@ impl Workspace {
             self.layer_drag = None;
         }
         if changed_session && self.hosts[index].model.selected.is_some() {
-            self.save();
+            self.save_state();
         }
         self.claim_visible();
         let cell = self.metrics().cell;
-        for ((host, _), term) in self.terminals.iter_mut() {
-            if *host == id {
-                term.resize_if_owner(cell);
+        let host_keys: Vec<_> = self
+            .terminals
+            .keys()
+            .filter(|(host, _)| *host == id)
+            .cloned()
+            .collect();
+        for key in host_keys {
+            let visible_focused = self.pane_visible_in_focused_window(&key);
+            if let Some(term) = self.terminals.get_mut(&key) {
+                term.resize_if_owner(cell, visible_focused);
             }
         }
         self.sync_prefetch();
@@ -1184,7 +1513,10 @@ impl Workspace {
     /// Take size ownership of the panes on screen, as the native Rex apps and multiplexers
     /// do: once per pane while this window has focus, and again each time it comes forward.
     /// Another client taking a pane back is left alone until then (or until input here).
+    /// A block this client cannot draw has nothing to own, and one that is down is claimed
+    /// once it is back.
     pub fn claim_visible(&mut self) {
+        let claimable = |b: &rexrs::api::session::LayerBlock| b.is_terminal_ui() && b.takes_calls();
         if !self.window_focused {
             return;
         }
@@ -1204,6 +1536,7 @@ impl Workspace {
                         layer.blocks.iter().filter_map(|block| {
                             let id = block.block_id.as_ref()?;
                             (block.owner.is_none()
+                                && claimable(block)
                                 && cx.model.terminals.contains_key(id)
                                 && rex_rune::layout::block_visible(window, layer, id)
                                 && !self.claimed.contains(&cx.key(id)))
@@ -1216,8 +1549,10 @@ impl Workspace {
                 }
             }
             for (host, id, session, blocks) in requests {
+                let epoch = self.hosts[host].model.connection_epoch;
                 self.claimed
                     .extend(blocks.iter().map(|block| (id, block.clone())));
+                self.note_claims(id, epoch, &blocks);
                 self.send(
                     host,
                     HostCommand::Claim {
@@ -1235,19 +1570,29 @@ impl Workspace {
         };
         let Some(window) = model.window() else { return };
         let id = self.hosts[self.active].id;
+        let epoch = model.connection_epoch;
+        let window_id = window.window_id.clone();
+        // Keep exact K4 one-Claim-per-block-per-focus-period semantics: only blocks already
+        // recorded in `self.claimed` (by an earlier `claim_visible` or by `bring_up_claimed`
+        // for this focus period) are skipped, never because a cached view says `owner == us`.
         let blocks: Vec<String> = window
             .layers
             .iter()
             .flat_map(|l| &l.blocks)
+            .filter(|b| claimable(b))
             .filter_map(|b| b.block_id.clone())
             .filter(|b| !self.claimed.contains(&(id, b.clone())))
             .collect();
+        if let Some(window_id) = window_id {
+            self.claimed_tabs.insert((id, session.clone(), window_id));
+        }
         if blocks.is_empty() {
             return;
         }
         for b in &blocks {
             self.claimed.insert((id, b.clone()));
         }
+        self.note_claims(id, epoch, &blocks);
         self.send(
             self.active,
             HostCommand::Claim {
@@ -1256,6 +1601,150 @@ impl Workspace {
                 mode: OwnMode::Take,
             },
         );
+    }
+
+    /// Whether a foreground navigation to `session`/`window` on `host` should pipeline a
+    /// `session.own_block` claim: only when `claim_visible` would claim (focused ordinary
+    /// window, not workspace slots, and not returning to a tab already claimed in this
+    /// focus period, even if its view was dropped by a reconnect).
+    pub(super) fn navigation_should_claim(
+        &self,
+        host: usize,
+        session: &str,
+        window: Option<&str>,
+    ) -> bool {
+        if !self.window_focused || self.slots.in_workspace() {
+            return false;
+        }
+        let id = self.hosts[host].id;
+        let model = &self.hosts[host].model;
+        let resolved_window = window
+            .or_else(|| model.active_window_id(session))
+            .or_else(|| model.local_tabs.get(session).map(|t| t.window_id.as_str()));
+        if let Some(w) = resolved_window {
+            if self
+                .claimed_tabs
+                .contains(&(id, session.to_owned(), w.to_owned()))
+            {
+                return false;
+            }
+        } else if self
+            .claimed_tabs
+            .iter()
+            .any(|(h, s, _)| *h == id && s == session)
+        {
+            return false;
+        }
+        let target = window
+            .and_then(|w| model.window_in(session, Some(w)))
+            .or_else(|| model.window_of(session));
+        // If we already know this tab and claimed any of its panes in this focus period,
+        // leave claiming to `claim_visible` so returning to a claimed tab never re-claims it.
+        !target.is_some_and(|w| {
+            w.layers.iter().flat_map(|l| &l.blocks).any(|b| {
+                b.block_id
+                    .as_deref()
+                    .is_some_and(|block| self.claimed.contains(&(id, block.to_owned())))
+            })
+        })
+    }
+
+    /// Whether `key` is a visible pane in the currently focused window (ordinary active tab or
+    /// visible workspace slot), gating pre-stream `Term::resize_if_owner`.
+    pub(super) fn pane_visible_in_focused_window(&self, key: &(HostId, String)) -> bool {
+        if !self.window_focused {
+            return false;
+        }
+        if self.slots.in_workspace() {
+            return self.slots.leaves.iter().any(|slot| {
+                slot.host == key.0
+                    && self
+                        .slot_ctx(Some(slot.id))
+                        .and_then(|cx| cx.window)
+                        .is_some_and(|w| {
+                            w.layers.iter().any(|l| {
+                                l.blocks
+                                    .iter()
+                                    .any(|b| b.block_id.as_deref() == Some(key.1.as_str()))
+                                    && rex_rune::layout::block_visible(w, l, &key.1)
+                            })
+                        })
+            });
+        }
+        let Some(host) = self.hosts.get(self.active).filter(|h| h.id == key.0) else {
+            return false;
+        };
+        host.model.window().is_some_and(|w| {
+            w.layers.iter().any(|l| {
+                l.blocks
+                    .iter()
+                    .any(|b| b.block_id.as_deref() == Some(key.1.as_str()))
+                    && rex_rune::layout::block_visible(w, l, &key.1)
+            })
+        })
+    }
+
+    /// The grid of the one pane `host` shows now, when it shows exactly one unzoomed tiled
+    /// pane: what a switch to another single-pane tab gives its pane (columns, rows, cell
+    /// pixels).
+    pub(super) fn single_pane_grid(&self, host: usize) -> Option<(u16, u16, u16, u16)> {
+        if self.slots.in_workspace() || host != self.active {
+            return None;
+        }
+        let window = self.hosts[host].model.window()?;
+        if rex_rune::layout::any_zoomed(window) {
+            return None;
+        }
+        let mut visible = window.layers.iter().flat_map(|layer| {
+            layer.blocks.iter().filter_map(move |block| {
+                let id = block.block_id.as_deref()?;
+                rex_rune::layout::block_visible(window, layer, id)
+                    .then_some((layer.kind.as_str(), id))
+            })
+        });
+        let (Some(("tiled", block)), None) = (visible.next(), visible.next()) else {
+            return None;
+        };
+        // The grid as laid out, as `Term::resize_if_owner` measures it, whether or not this
+        // client has sized it yet.
+        let rect = self.terminals.get(&self.term_key(block))?.rect;
+        let cell = self.metrics().cell;
+        if rect[2] <= 0. || rect[3] <= 0. {
+            return None;
+        }
+        let cols = (rect[2] / cell.0).floor().clamp(1., 65535.) as u16;
+        let rows = (rect[3] / cell.1).floor().clamp(1., 65535.) as u16;
+        Some((cols, rows, cell.0.ceil() as u16, cell.1.ceil() as u16))
+    }
+
+    /// Marks the panes a claim just went out for on `epoch`, so each one still opening holds
+    /// its first frame for the claim's answer and the resize after it (`Status::claiming`). A
+    /// pane already live keeps drawing: focus claims again every pane it shows.
+    fn note_claims(&mut self, host: HostId, epoch: u64, blocks: &[String]) {
+        let now = std::time::Instant::now();
+        self.claims_sent.retain(|_, claim| {
+            !claim.answered && now.duration_since(claim.sent) < std::time::Duration::from_secs(5)
+        });
+        let pending = super::term::PendingClaim {
+            epoch,
+            sent: now,
+            answered: false,
+        };
+        for block in blocks {
+            let key = (host, block.clone());
+            let mut is_live = false;
+            if let Some(term) = self.terminals.get_mut(&key) {
+                let m = term.connection.model.lock().expect("terminal model");
+                is_live = m.connected;
+                if m.opening && !m.connected {
+                    drop(m);
+                    term.pending_claim = Some(pending);
+                }
+            }
+            if !is_live {
+                self.claims_sent.insert(key, pending);
+            }
+        }
     }
 
     /// Whether the window is drawn with rounded corners while it floats: the setting, where
@@ -1284,12 +1773,20 @@ impl Workspace {
 
     pub fn window_focus(&mut self, focused: bool) {
         self.window_focused = focused;
+        self.focus_generation = self.focus_generation.wrapping_add(1);
+        for host in &self.hosts {
+            host.connection
+                .set_window_focus(focused, self.focus_generation);
+        }
         self.sync_presence();
         self.bindings.sequence.clear();
         if focused {
+            self.links.registration.focused();
             self.reload_shortcuts();
             self.check_compositing();
         } else {
+            self.claimed.clear();
+            self.claimed_tabs.clear();
             self.bindings.consumed.clear();
             self.forwarded.clear();
             self.held_option = OptionSides::NEITHER;
@@ -1299,8 +1796,12 @@ impl Workspace {
             self.pane_follow.forget();
         }
         if !focused {
+            self.revoke_in_flight_clipboard_replies();
             if self.panel.as_ref().is_some_and(Panel::is_context_menu) {
                 self.cancel_panel_quiet();
+            }
+            if self.is_clipboard_read_open() {
+                self.dismiss_clipboard_read(None);
             }
             self.cancel_layer_drag();
             self.cancel_slot_drag();
@@ -1312,6 +1813,7 @@ impl Workspace {
         }
         if focused {
             self.claimed.clear();
+            self.claimed_tabs.clear();
             self.claim_visible();
             // Seeing the tab on screen can take its row out of an open Activity list.
             let selection = self.activity_selection();
@@ -1509,11 +2011,12 @@ impl Workspace {
     pub fn refresh_terminal(&mut self, key: &(HostId, String)) {
         let cell = self.metrics().cell;
         let forced = self.settings.terminal.cursor_force;
+        let visible_focused = self.pane_visible_in_focused_window(key);
         if let Some(term) = self.terminals.get_mut(key) {
             let cursor = term.cursor_mark();
             term.refresh();
             term.cache_images(self.images.as_ref());
-            term.resize_if_owner(cell);
+            term.resize_if_owner(cell, visible_focused);
             // Activity at the cursor, or a cursor that no longer blinks, is drawn at once.
             if term.cursor_mark() != cursor || !term.cursor_may_blink(forced, cell) {
                 self.cursor_touched(key);
@@ -1616,6 +2119,42 @@ impl Workspace {
         } else {
             1.
         }
+    }
+
+    /// What the desktop does with Background blur (#456), for Settings.
+    pub fn blur_state(&self) -> super::platform::chrome::blur::Blur {
+        super::platform::chrome::blur::state(super::platform::chrome::blur::Facts {
+            asked: self.blur_offered.get(),
+            composited: self.window_composited,
+        })
+    }
+
+    /// Whether Background blur is on in the settings: any saved percentage above 0.
+    pub fn background_blur_on(&self) -> bool {
+        self.settings.interface.background_blur > 0
+    }
+
+    /// Whether the window asks the desktop to blur what is behind it: the setting is on, the
+    /// background is drawn translucent, and the desktop can be asked. Everywhere else the
+    /// window sends no blur request at all.
+    pub fn blurs_window(&self, offered: bool) -> bool {
+        super::platform::chrome::blur::BLUR_WINDOW
+            && offered
+            && self.background_blur_on()
+            && self.background_opacity() < 1.
+    }
+
+    /// Turns Background blur on (100%) or off (0, left out of the file) and saves it. A
+    /// hand-edited strength such as 150 reads as on and is kept until this is used.
+    pub fn toggle_background_blur(&mut self, tx: &mut Tx) {
+        let blur = &mut self.settings.interface.background_blur;
+        *blur = if *blur > 0 {
+            0
+        } else {
+            rex_rune::settings::interface::BACKGROUND_BLUR_ON
+        };
+        self.save();
+        tx.instant();
     }
 
     /// Steps Background opacity (`step` -1 or 1) to the next multiple of 5% below or above
@@ -1799,11 +2338,29 @@ impl Workspace {
         }
         self.resized = None;
         self.settings.window_size = Some(self.viewport.map(f32::round));
-        self.save();
+        self.save_state();
         None
     }
 
-    pub fn save(&mut self) {
+    /// Saves what the person chose, and any window state that changed with it. For a change
+    /// that is only window state, use [`Self::save_state`].
+    pub fn save(&mut self) -> bool {
+        self.collect_state();
+        let result = self
+            .settings
+            .save_merged_with_state(&self.settings_path, &self.state_path);
+        self.saved(result)
+    }
+
+    /// Saves the window state alone: where the person is and how the window looks. It never
+    /// touches the settings file, which may be under version control (#491).
+    pub fn save_state(&mut self) -> bool {
+        self.collect_state();
+        let result = self.settings.save_state_merged(&self.state_path);
+        self.saved(result)
+    }
+
+    fn collect_state(&mut self) {
         self.settings.last_host = self
             .settings
             .hosts
@@ -1811,10 +2368,19 @@ impl Workspace {
             .map(|h| h.endpoint.clone());
         self.settings.sidebar_width = self.sidebar.width();
         self.settings.sidebar_open = self.sidebar.is_open();
-        if let Err(error) = self.settings.save_merged(&self.settings_path) {
-            self.notify(format!("Preferences not saved: {error:#}"));
+        if !self.settings.only_builtin_local_host() {
+            // A host was added, edited or removed, or something was chosen for it.
+            self.end_first_run();
         }
+    }
+
+    fn saved(&mut self, result: anyhow::Result<()>) -> bool {
         self.sync_prefetch();
+        if let Err(error) = result {
+            self.notify(format!("Preferences not saved: {error:#}"));
+            return false;
+        }
+        true
     }
 
     /// Ask each host for the views of the sessions whose windows the sidebar lists: those
@@ -1844,8 +2410,30 @@ impl Workspace {
         &self.hosts[self.active].model
     }
 
+    pub(super) fn input_waits_for_pane(&mut self) -> bool {
+        if self.navigation.awaiting_pane() {
+            self.inform("Waiting for pane focus. Input was not sent.");
+            return true;
+        }
+        false
+    }
+
     pub fn focused_block(&self) -> Option<String> {
         self.model().focused().map(str::to_owned)
+    }
+
+    /// The focused pane when keyboard input, paste and implicit-pane actions may address it:
+    /// `None` between an Activity split click and the server's confirmation of focus, while
+    /// display surfaces (`focused_block`) keep the current layout stable.
+    pub(super) fn input_block(&self) -> Option<String> {
+        (!self.navigation.awaiting_pane())
+            .then(|| self.focused_block())
+            .flatten()
+    }
+
+    pub(super) fn input_terminal_mut(&mut self) -> Option<&mut Term> {
+        let key = self.term_key(&self.input_block()?);
+        self.terminals.get_mut(&key)
     }
 
     pub fn focused_key(&self) -> Option<(HostId, String)> {
@@ -1911,9 +2499,47 @@ impl Workspace {
     }
 
     pub fn send(&mut self, index: usize, command: HostCommand) {
+        if matches!(
+            &command,
+            HostCommand::Navigate { .. }
+                | HostCommand::Select(_)
+                | HostCommand::RestoreSelected(_)
+                | HostCommand::FocusActivityPane(_)
+                | HostCommand::ReverseFocusHistory { .. }
+                | HostCommand::Close { .. }
+                | HostCommand::Reconnect
+                | HostCommand::NewTerminal { .. }
+                | HostCommand::CreateSession { .. }
+        ) || matches!(
+            &command,
+            HostCommand::Request { method, .. }
+                if method.starts_with("session.focus")
+                    || matches!(
+                        method.as_str(),
+                        "session.new_window"
+                            | "session.new_split"
+                            | "session.new_layer"
+                            | "session.zoom_block"
+                            | "session.move_block"
+                    )
+        ) {
+            self.revoke_in_flight_clipboard_replies();
+        }
+        if matches!(command, HostCommand::Reconnect) {
+            // Asked to connect: from now on a failure says so.
+            self.end_first_run();
+        }
         if self.hosts[index].connection.commands.send(command).is_err() {
             self.notify("Host worker stopped. Restart Rex to reconnect.");
         }
+    }
+
+    /// Focuses `key` on its host and revokes any in-flight clipboard replies first.
+    pub(super) fn focus_terminal(&mut self, key: &(HostId, String)) -> bool {
+        self.revoke_in_flight_clipboard_replies();
+        self.terminals
+            .get(key)
+            .is_some_and(|t| t.connection.commands.focus().is_ok())
     }
 
     pub fn request(&mut self, method: &str, mut payload: Value) {
@@ -1961,6 +2587,54 @@ impl Workspace {
             None => HostCommand::Request { method, payload },
         };
         self.send(host, command);
+    }
+
+    /// Open a new tab in `session` on `host`, resolving its starting directory from an
+    /// explicit `cwd_override` (for example `client.tab.new` args), else `terminal.new_tab_cwd`,
+    /// inheriting `cwd_from` only in [`NewTabCwd::Inherit`].
+    pub(super) fn open_new_tab(
+        &mut self,
+        host: usize,
+        session: &str,
+        cwd_from: Option<&str>,
+        cwd_override: Option<&str>,
+    ) {
+        use rex_rune::settings::terminal::{NewTabCwd, sanitize_new_tab_cwd};
+
+        let mut layout = self.new_terminal(host);
+        let explicit_cwd = cwd_override
+            .and_then(sanitize_new_tab_cwd)
+            .map(str::to_owned);
+        let (cwd, source_block) = if let Some(dir) = explicit_cwd {
+            (Some(dir), None)
+        } else {
+            match self.settings.terminal.new_tab_cwd {
+                NewTabCwd::Inherit => (None, cwd_from),
+                NewTabCwd::Home => (None, None),
+                NewTabCwd::Custom => (
+                    self.settings
+                        .terminal
+                        .custom_new_tab_cwd()
+                        .map(str::to_owned),
+                    None,
+                ),
+            }
+        };
+        if let Some(dir) = cwd.as_deref() {
+            rex_rune::layout::with_cwd(&mut layout, dir);
+        }
+        let payload = json!({"window_label": DEFAULT_TAB_LABEL, "layout": layout, "focus": true});
+        self.open_terminal(host, "session.new_window", payload, session, source_block);
+    }
+
+    /// Open a new tab in the active session on screen, optionally overriding the configured
+    /// starting working directory.
+    pub(super) fn new_tab_on_screen(&mut self, cwd_override: Option<&str>, _tx: &mut Tx) {
+        self.exit_copy_mode();
+        if let Some(session) = self.model().selected.clone() {
+            let from = self.input_block();
+            self.open_new_tab(self.active, &session, from.as_deref(), cwd_override);
+        }
     }
 
     /// One new terminal for `host`: its default shell, with the declared theme unless the
@@ -2062,6 +2736,14 @@ impl Workspace {
     }
 
     pub fn terminal_command(&mut self, key: &(HostId, String), command: Command) {
+        // A pane's Retry has no stream to resume while its host waits to be asked.
+        if matches!(command, Command::Reconnect)
+            && let Some(host) = self.host_index(key.0)
+            && self.hosts[host].model.awaits_retry()
+        {
+            self.send(host, HostCommand::Reconnect);
+            return;
+        }
         if let Some(term) = self.terminals.get_mut(key) {
             term.send(command);
         }
@@ -2072,6 +2754,7 @@ impl Workspace {
     }
 
     pub fn activate_host(&mut self, host: usize, tx: &mut Tx) {
+        self.revoke_in_flight_clipboard_replies();
         self.leave_for_server(tx);
         self.clear_focus_history_walk();
         self.exit_copy_mode();
@@ -2079,12 +2762,13 @@ impl Workspace {
         self.observe_navigation();
         self.navigation.cancel();
         self.settings.hosts[host].collapsed = false;
+        self.leave_pairing_host(host);
         self.active = host;
         self.drag = None;
         self.layer_drag = None;
         self.update_visibility();
         self.observe_navigation();
-        self.save();
+        self.save_state();
         self.update_title(tx);
     }
 
@@ -2092,6 +2776,7 @@ impl Workspace {
     /// on, so it ends here rather than at the next key: switching away and back must not bring
     /// back a mode nobody entered again.
     pub fn update_visibility(&mut self) {
+        self.reconcile_in_flight_clipboard_replies();
         self.sync_presence();
         self.cancel_rearrange();
         self.revalidate_key_modes();
@@ -2124,7 +2809,7 @@ impl Workspace {
         );
     }
 
-    /// Both sidebar positions return tabs to the toolbar when the sidebar closes.
+    /// Whether the open sidebar lists tabs, independent of the toolbar.
     pub fn sidebar_tabs(&self) -> bool {
         self.settings.vertical_tabs && self.sidebar.is_open()
     }
@@ -2137,6 +2822,10 @@ impl Workspace {
 
     pub fn by_state(&self) -> bool {
         self.sidebar.is_open() && self.settings.tab_position() == TabPosition::ByState
+    }
+
+    pub fn activity_sidebar(&self) -> bool {
+        self.by_state() && self.settings.interface.sidebar_activity
     }
 
     /// Whether the sidebar lists saved host `index` under the current host filter. The active
@@ -2156,11 +2845,13 @@ impl Workspace {
         }
     }
 
-    /// Open the sidebar's host filter list against its button.
+    /// Open the sidebar's host or view filter list against its button.
     pub fn open_host_filter(&mut self, tx: &mut Tx) {
-        self.open_panel(PanelKind::HostFilter, "Filter hosts", &[]);
+        self.open_panel(PanelKind::HostFilter, self.sidebar_filter_title(), &[]);
         let entries = self.entries();
-        let current = entries.iter().position(|entry| entry.current);
+        let current = entries
+            .iter()
+            .position(|entry| entry.enabled && entry.current);
         if let Some(panel) = self.panel.as_mut().filter(|p| p.is_list()) {
             panel.anchor_to = Some("sidebar-host-filter".to_owned());
             if let Some(current) = current {
@@ -2234,6 +2925,7 @@ impl Workspace {
         self.settings.set_tab_position(position);
         if position != TabPosition::Top {
             self.sidebar.set_open(true);
+            self.layout_sidebar();
         }
         self.save();
     }
@@ -2242,7 +2934,26 @@ impl Workspace {
         self.clear_focus_history_walk();
         self.cancel_rearrange();
         self.sidebar.toggle();
+        self.layout_sidebar();
+        self.save_state();
+    }
+
+    pub fn toggle_sidebar_activity(&mut self, tx: &mut Tx) {
+        self.clear_focus_history_walk();
+        self.cancel_rearrange();
+        if self.activity_sidebar() {
+            self.settings.interface.sidebar_activity = false;
+        } else {
+            self.settings.set_tab_position(TabPosition::ByState);
+            self.settings.interface.sidebar_activity = true;
+            if !self.sidebar.is_open() {
+                self.sidebar.set_open(true);
+                self.layout_sidebar();
+            }
+        }
+        self.reveal_tab_again = true;
         self.save();
+        tx.instant();
     }
 
     pub fn perform(&mut self, action: Intent, tx: &mut Tx) {
@@ -2335,7 +3046,7 @@ impl Workspace {
                 self.select(host, id, tx)
             }
             Intent::ActivityTab(target) => self.choose_activity(target, tx),
-            Intent::Port(key) => self.use_port(&key, false, tx),
+            Intent::Port(key) => self.use_port(&key, super::ports::PortAction::Copy, tx),
             Intent::InspectProgramResume => {}
             Intent::Tab(id) => {
                 if let Some(session) = self.model().selected.clone() {
@@ -2363,6 +3074,19 @@ impl Workspace {
                 self.open_panel(PanelKind::Hosts(query), &title, &[])
             }
             Intent::RetryHost(host) => self.send(host, HostCommand::Reconnect),
+            Intent::PauseRetries(id, pause) => {
+                if let Some(host) = self.host_index(id) {
+                    self.set_pause_retries(host, pause);
+                }
+            }
+            Intent::MoveHost(id, delta) => {
+                if let Some(onto) = self
+                    .host_index(id)
+                    .and_then(|host| self.host_beside(host, delta))
+                {
+                    self.move_host(id, onto, tx);
+                }
+            }
             Intent::OpenHostFilter => self.open_host_filter(tx),
             Intent::HostFilterAll => self.set_host_filter(HostFilter::All, tx),
             Intent::HostFilterOnline => self.set_host_filter(HostFilter::Online, tx),
@@ -2375,6 +3099,10 @@ impl Workspace {
             Intent::HostFilterToggle(host) => {
                 self.toggle_host_filter(host);
                 tx.instant();
+            }
+            Intent::SidebarFilter(filter) => {
+                filter.apply(self);
+                self.close_panel(tx);
             }
             Intent::ChooseTheme => {
                 // Read each file once on open. Filtering and repainting just look up colours.
@@ -2485,26 +3213,14 @@ impl Workspace {
                     panel.save_shared = save_shared;
                 }
             }
-            Intent::NewWindow => {
-                self.exit_copy_mode();
-                if let Some(session) = self.model().selected.clone() {
-                    let from = self.focused_block();
-                    let layout = self.new_terminal(self.active);
-                    let payload =
-                        json!({"window_label":DEFAULT_TAB_LABEL,"layout":layout,"focus":true});
-                    self.open_terminal(
-                        self.active,
-                        "session.new_window",
-                        payload,
-                        &session,
-                        from.as_deref(),
-                    );
-                }
-            }
+            Intent::NewWindow => self.new_tab_on_screen(None, tx),
             Intent::Split(direction) => {
+                if self.input_waits_for_pane() {
+                    return;
+                }
                 self.exit_copy_mode();
                 if let (Some(session), Some(block)) =
-                    (self.model().selected.clone(), self.focused_block())
+                    (self.model().selected.clone(), self.input_block())
                 {
                     let layout = self.new_terminal(self.active);
                     let payload = self.split_payload(self.active, &block, direction, layout);
@@ -2547,12 +3263,15 @@ impl Workspace {
             },
             Intent::Window(target, action) => self.tab_action(target, action, tx),
             Intent::Zoom => {
-                if let Some(block) = self.focused_block() {
+                if !self.input_waits_for_pane()
+                    && let Some(block) = self.input_block()
+                {
                     self.request("session.zoom_block", json!({"block_id":block}));
                 }
             }
             Intent::Sidebar => self.toggle_sidebar(),
             Intent::Settings => {
+                self.revoke_in_flight_clipboard_replies();
                 self.cancel_slot_drag();
                 self.exit_copy_mode();
                 self.cancel_layer_drag();
@@ -2561,6 +3280,7 @@ impl Workspace {
                 self.bindings.sequence.clear();
                 self.reload_shortcuts();
                 self.shortcut_filter = TextEdit::new("");
+                self.new_tab_cwd_input = TextEdit::new(&self.settings.terminal.new_tab_cwd_path);
                 self.settings_nav.opened();
                 self.recorder = None;
                 let back = self.take_panel();
@@ -2629,6 +3349,7 @@ impl Workspace {
                 );
                 if let Some(panel) = &mut self.panel {
                     panel.opened_shared_id = opened_shared_id;
+                    panel.pause_retries = h.pause_retries;
                 }
             }
             Intent::RemoveHost(host) => {
@@ -2695,11 +3416,12 @@ impl Workspace {
         }
         self.settings.hosts[host].collapsed = false;
         self.leave_for_server(tx);
+        self.leave_pairing_host(host);
         self.active = host;
         self.drag = None;
         self.layer_drag = None;
         self.update_visibility();
-        self.save();
+        self.save_state();
         self.update_title(tx);
         let shell = self.settings.hosts[host].shell.clone();
         self.send(host, HostCommand::CreateSession { label, shell });
@@ -2709,7 +3431,11 @@ impl Workspace {
     pub fn host_menu(&mut self, host: usize, anchor: (f32, f32)) {
         let mut title = self.settings.hosts[host].label.clone();
         if !self.hosts[host].model.connected {
-            title.push_str(" · Offline");
+            title.push_str(" · ");
+            title.push_str(super::widgets::offline_word(
+                &self.hosts[host].model,
+                "Offline",
+            ));
         }
         let scale = self.ui_scale();
         self.open_panel(PanelKind::Host(host), &title, &[]);
@@ -2738,10 +3464,12 @@ impl Workspace {
         }
     }
 
-    /// Sends a person's close. Rex holds it for Undo close as long as the Undo Close time
-    /// limit says, or as long as `hold` asks when a close skipped its question (#223): that
-    /// close keeps its 10 minutes whatever the limit, because Undo close is its safety net.
-    /// With the limit Off nothing is held and the programs end at once.
+    /// Sends a person's close, or the auto-close of an empty windowless disposable session
+    /// (`undo_for_secs: Some(0)`, which sets no undo hold or `undo_until`). Rex holds a
+    /// person's close for Undo close as long as the Undo Close time limit says, or as long
+    /// as `hold` asks when a close skipped its question (#223): that close keeps its 10
+    /// minutes whatever the limit, because Undo close is its safety net. With the limit Off
+    /// nothing is held and the programs end at once.
     pub(super) fn send_close(&mut self, host: usize, kind: HumanClose, payload: Value, hold: Hold) {
         use rex_rune::connection::{
             DEFAULT_UNDO_CLOSE_SECS, UNDO_CLOSE_MIN_API_REVISION, UNDO_CLOSE_SECS_MIN_API_REVISION,
@@ -2797,6 +3525,10 @@ impl Workspace {
 
     /// Ctrl Shift W: closes the focused pane of a split tab, or the tab when it has one pane.
     pub fn close_focused(&mut self, tx: &mut Tx) {
+        // Missing focus during a split change must never mean "close the tab".
+        if self.input_waits_for_pane() {
+            return;
+        }
         let Some(window) = self.model().window() else {
             return;
         };
@@ -2804,7 +3536,7 @@ impl Workspace {
         let id = window.window_id.clone();
         // Only bypass confirmation when the focused block belongs to this tab.
         if panes > 1
-            && let Some(target) = self.focused_block().and_then(|b| self.target(&b))
+            && let Some(target) = self.input_block().and_then(|b| self.target(&b))
             && (!self.close_may_skip()
                 || rex_rune::layers::layer_of(window, &target.block).is_some())
         {
@@ -2820,28 +3552,40 @@ impl Workspace {
 
     pub fn target(&self, block: &str) -> Option<PaneTarget> {
         let model = self.model();
+        let window = model.window()?;
         Some(PaneTarget {
             host: self.active,
+            host_id: self.hosts[self.active].id,
+            epoch: model.connection_epoch,
+            window: window.window_id.clone(),
             session: model.selected.clone()?,
             block: block.into(),
             label: self.block_label(block),
             name: self.pane_name(block),
-            tab: super::activity::tab_name(model, model.window()?, self.generated_titles()),
+            tab: super::activity::tab_name(model, window, self.generated_titles()),
         })
     }
 
     pub fn target_exists(&self, target: &PaneTarget) -> bool {
-        self.hosts[target.host]
-            .model
-            .views
-            .get(&target.session)
-            .is_some_and(|v| {
-                v.windows
-                    .iter()
-                    .flat_map(|w| &w.layers)
-                    .flat_map(|l| &l.blocks)
-                    .any(|b| b.block_id.as_deref() == Some(&target.block))
-            })
+        self.pane_window(target).is_some()
+    }
+
+    /// The tab and connection named by a pane close must still be the ones
+    /// the user saw. The worker checks the same epoch again after queueing.
+    fn send_pane_close(&mut self, target: &PaneTarget, payload: Value, mut hold: Hold) {
+        if !self.hosts.get(target.host).is_some_and(|host| {
+            host.id == target.host_id
+                && host.model.connected
+                && host.model.connection_epoch == target.epoch
+        }) || self
+            .pane_window(target)
+            .is_none_or(|w| w.window_id != target.window)
+        {
+            self.inform("That pane changed. Nothing was closed.");
+            return;
+        }
+        hold.epoch = Some(target.epoch);
+        self.send_close(target.host, HumanClose::Pane, payload, hold);
     }
 
     /// The floating-layer verbs for a captured pane, anchored where the pane menu was: the
@@ -2974,6 +3718,7 @@ impl Workspace {
                 }
                 self.session_request(&target, "session.move", payload);
             }
+            SessionAction::CopyLink => self.copy_session_link(&target, tx),
             SessionAction::Close => {
                 self.close_session(target, tx);
             }
@@ -3090,6 +3835,42 @@ impl Workspace {
         }
     }
 
+    /// The one close for a disposable `-e`/`--exec` session whose launched command exited
+    /// and left its session with no blocks or windows. Sent through `send_close`, which
+    /// closes nothing but that empty, windowless session; no undo hold is asked for because
+    /// Rex holds undo only for a session with a window. Stale, advanced or changed state
+    /// sends nothing.
+    fn finish_auto_close(
+        &mut self,
+        index: usize,
+        request: rex_rune::connection::auto_close::CloseRequest,
+    ) {
+        let ready = {
+            let model = &self.hosts[index].model;
+            model.connected
+                && model.connection_epoch == request.epoch
+                && model
+                    .sessions
+                    .iter()
+                    .any(|session| session.session_id == request.session)
+                && model.views.get(&request.session).is_some_and(|view| {
+                    view.windows.is_empty() && view.revision == request.view_revision
+                })
+        };
+        if !ready {
+            return;
+        }
+        self.send_close(
+            index,
+            HumanClose::Session,
+            json!({"session_id": request.session}),
+            Hold {
+                epoch: Some(request.epoch),
+                undo_for_secs: Some(0),
+            },
+        );
+    }
+
     fn confirm_session_close(&mut self, target: SessionTarget, blocks: Blocks) {
         let host = &self.settings.hosts[target.host].label;
         let tab_count = self.hosts[target.host]
@@ -3133,6 +3914,18 @@ impl Workspace {
                 },
             );
         };
+        let needs_terminal = matches!(
+            action,
+            PaneAction::Download
+                | PaneAction::InsertPath
+                | PaneAction::GoToDirectory
+                | PaneAction::ProgramResume
+        );
+        if needs_terminal && !self.is_terminal_pane(&target) {
+            self.close_panel(tx);
+            self.inform("That works only in a terminal pane.");
+            return;
+        }
         match action {
             PaneAction::Split(direction) => {
                 let layout = self.new_terminal(target.host);
@@ -3170,7 +3963,7 @@ impl Workspace {
                 };
                 if let Some(hold) = self.unasked_close(target.host, closing) {
                     self.close_panel(tx);
-                    self.send_close(target.host, HumanClose::Pane, payload, hold);
+                    self.send_pane_close(&target, payload, hold);
                     return;
                 }
                 let title = format!("Close {} in {}?", target.name, target.tab);
@@ -3229,6 +4022,7 @@ impl Workspace {
     pub(super) fn confirm(&mut self, title: &str, method: &str, payload: Value, description: &str) {
         self.cancel_slot_drag();
         self.clear_focus_history_walk();
+        self.revoke_in_flight_clipboard_replies();
         self.exit_copy_mode();
         self.cancel_layer_drag();
         self.cancel_rearrange();
@@ -3251,6 +4045,7 @@ impl Workspace {
                     || matches!(
                         method,
                         "server.stop"
+                            | super::server_pairing::REMOVE
                             | super::server_tailscale::DISABLE
                             | super::server_tailscale::LOGOUT
                     ) && matches!(p.kind, PanelKind::Settings)
@@ -3292,6 +4087,7 @@ impl Workspace {
     }
 
     pub fn open_panel(&mut self, kind: PanelKind, title: &str, fields: &[(&str, &str, &str)]) {
+        self.revoke_in_flight_clipboard_replies();
         self.cancel_slot_drag();
         self.clear_focus_history_walk();
         self.exit_copy_mode();
@@ -3316,6 +4112,7 @@ impl Workspace {
                     | PanelKind::StartSsh { .. }
                     | PanelKind::InstallSsh { .. }
                     | PanelKind::PairDevice(_)
+                    | PanelKind::PairingSheet(_)
                     | PanelKind::Prompt(_)
                     | PanelKind::Themes
                     | PanelKind::Fonts(_)
@@ -3415,6 +4212,21 @@ impl Workspace {
 
     pub(super) fn take_panel(&mut self) -> Option<Panel> {
         let panel = self.panel.take();
+        if let Some(Panel {
+            kind: PanelKind::ClipboardRead(pending),
+            ..
+        }) = &panel
+            && !self.clipboard_read.take_suppress_cooldown()
+        {
+            let now = self.clipboard_read_now(std::time::Instant::now());
+            self.clipboard_read.record_cooldown(
+                (pending.capture.host_id, pending.capture.block.clone()),
+                now,
+            );
+        }
+        if let Some(PanelKind::PairingSheet(sheet)) = panel.as_ref().map(|p| &p.kind) {
+            self.forget_pairing_link(sheet.host, sheet.epoch);
+        }
         // Rune can no longer deliver DragEnd to a row once its popover unmounts.
         if matches!(panel.as_ref().map(|p| &p.kind), Some(PanelKind::Downloads)) {
             self.downloads.dragging = None;
@@ -3443,6 +4255,10 @@ impl Workspace {
             self.cancel_open_prompt(None);
             return;
         }
+        if self.is_clipboard_read_open() {
+            self.deny_clipboard_read(None);
+            return;
+        }
         if self.leave_folder_field() {
             return;
         }
@@ -3461,6 +4277,10 @@ impl Workspace {
     pub fn cancel_panel(&mut self, tx: &mut Tx) {
         if self.is_prompt_open() {
             self.cancel_open_prompt(Some(tx));
+            return;
+        }
+        if self.is_clipboard_read_open() {
+            self.deny_clipboard_read(Some(tx));
             return;
         }
         if self.leave_folder_field() {
@@ -3601,7 +4421,7 @@ impl Workspace {
             return;
         }
         if self.ports_target().is_some() {
-            self.submit_port(false, tx);
+            self.submit_port(super::ports::PortAction::Copy, tx);
             return;
         }
         let Some(panel) = &self.panel else { return };
@@ -3757,6 +4577,12 @@ impl Workspace {
                     return;
                 }
                 let save_shared = self.panel.as_ref().is_some_and(|p| p.save_shared);
+                // Hidden for other endpoints, so a choice made before the endpoint changed
+                // away from SSH is not saved.
+                let pause_retries = self
+                    .panel
+                    .as_ref()
+                    .is_some_and(|p| p.pause_retries && p.edits_ssh_host());
                 let target = self.panel.as_ref().and_then(|p| p.target.clone());
                 let tab = self.panel.as_ref().and_then(|p| p.tab.clone());
                 let back = self.settings_back();
@@ -3818,9 +4644,11 @@ impl Workspace {
                         ),
                     },
                     Form::AddHost if save_shared => {
-                        if let Err(reason) =
-                            self.start_shared_add(values[0].clone(), values[1].clone())
-                        {
+                        if let Err(reason) = self.start_shared_add(
+                            values[0].clone(),
+                            values[1].clone(),
+                            pause_retries,
+                        ) {
                             self.notify(reason);
                         }
                     }
@@ -3830,6 +4658,7 @@ impl Workspace {
                             endpoint: values[1].clone(),
                             remote_control: false,
                             prompts: true,
+                            pause_retries,
                             collapsed: false,
                             shell: None,
                             shared: None,
@@ -3847,6 +4676,7 @@ impl Workspace {
                                 endpoint,
                                 remote_control: false,
                                 prompts: true,
+                                pause_retries,
                                 collapsed: false,
                                 shell: None,
                                 shared: None,
@@ -3865,14 +4695,24 @@ impl Workspace {
                                 host,
                                 values[0].clone(),
                                 values[1].clone(),
-                                shell,
-                                true,
+                                Some(super::shared_hosts::LocalEdit {
+                                    shell,
+                                    pause_retries,
+                                }),
                                 None,
                             ) {
                                 self.notify(reason);
                             }
                         } else {
+                            // A new endpoint gets a new connection, which starts with the
+                            // choice; otherwise the running one is told.
+                            if let Some(saved) = self.settings.hosts.get_mut(host)
+                                && saved.endpoint != values[1]
+                            {
+                                saved.pause_retries = pause_retries;
+                            }
                             self.edit_host(host, values[0].clone(), values[1].clone(), shell);
+                            self.set_pause_retries(host, pause_retries);
                         }
                     }
                 }
@@ -3930,6 +4770,14 @@ impl Workspace {
                     }
                     return;
                 }
+                if method == super::server_pairing::REMOVE {
+                    let target = self.panel.as_ref().and_then(|p| p.pairing_remove.clone());
+                    self.cancel_panel(tx);
+                    if let Some(target) = target {
+                        self.confirm_remove_pairing(target);
+                    }
+                    return;
+                }
                 if method == super::server_tailscale::DISABLE
                     || method == super::server_tailscale::LOGOUT
                 {
@@ -3966,7 +4814,7 @@ impl Workspace {
                         self.confirmed_pane_close(&target, &payload, Hold::default());
                     }
                     Some(target) => {
-                        self.send_close(target.host, HumanClose::Pane, payload, Hold::default());
+                        self.send_pane_close(&target, payload, Hold::default());
                     }
                     None if method == "session.close_window" || method == "block.close" => {
                         if let Some(session) = &self.model().selected {
@@ -3991,6 +4839,24 @@ impl Workspace {
         self.settings.font_size = (self.settings.font_size + delta).clamp(8., 48.);
         self.resize_terminals();
         self.save();
+    }
+
+    /// Step the terminal scroll speed multiplier by one step, staying in range, and save it.
+    pub fn change_scroll_multiplier(&mut self, step: i32) {
+        let least = SCROLL_MULTIPLIER_RANGE.0 / SCROLL_MULTIPLIER_STEP;
+        let most = SCROLL_MULTIPLIER_RANGE.1 / SCROLL_MULTIPLIER_STEP;
+        let current = self.settings.terminal.scroll_multiplier();
+        let steps = current / SCROLL_MULTIPLIER_STEP;
+        let next = match step.signum() {
+            0 => DEFAULT_SCROLL_MULTIPLIER / SCROLL_MULTIPLIER_STEP,
+            1 => ((steps + 1e-3).floor() + 1.).clamp(least, most),
+            _ => ((steps - 1e-3).ceil() - 1.).clamp(least, most),
+        } * SCROLL_MULTIPLIER_STEP;
+        let next = normalize_scroll_multiplier(next);
+        if next != current {
+            self.settings.terminal.scroll_multiplier = next;
+            self.save();
+        }
     }
 
     pub fn finish_drag(&mut self) {

@@ -162,7 +162,7 @@ impl Workspace {
         if !model.connected {
             return false;
         }
-        let Some(block) = self.focused_block() else {
+        let Some(block) = self.input_block() else {
             return false;
         };
         let Some(window) = model.window() else {
@@ -197,7 +197,7 @@ impl Workspace {
             self.inform("Copy mode requires a focused terminal.");
             return;
         };
-        let Some(block) = self.focused_block() else {
+        let Some(block) = self.input_block() else {
             self.inform("Copy mode requires a focused terminal.");
             return;
         };
@@ -228,6 +228,7 @@ impl Workspace {
         // Entering on a fresh pane cleanly exits any earlier session and cancels drags/modes.
         // Keep `forwarded` intact so key-up releases for keys pressed before entering copy
         // mode (such as Ctrl/Shift from Ctrl+Shift+X on kitty key-release clients) still drain.
+        self.revoke_in_flight_clipboard_replies();
         self.exit_copy_mode();
         self.cancel_layer_drag();
         self.cancel_rearrange();

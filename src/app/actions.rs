@@ -1,7 +1,7 @@
 //! Named workspace actions and actions offered to other Rex clients.
 //! The registry structure follows Andrea Zito (nivox), commit 8037d78.
 use super::{panel::Intent, splits::SplitWay, workspace::Workspace};
-use rex_rune::connection::Command;
+use rex_rune::connection::{Command, HostCommand};
 use rune::Tx;
 use serde_json::{Value, json};
 
@@ -19,6 +19,7 @@ pub const FOCUS_HISTORY_REVERSE: &str = "client.focus_history.reverse";
 pub const DOWNLOAD: &str = "pane.download";
 pub const FULL_SCREEN: &str = "client.full_screen.toggle";
 pub const UNDO_CLOSE: &str = "client.undo_close";
+pub const SIDEBAR_ACTIVITY_TOGGLE: &str = "client.sidebar.activity.toggle";
 
 #[derive(Clone, Copy)]
 enum Handler {
@@ -27,6 +28,7 @@ enum Handler {
     Settings,
     Shortcuts,
     Sidebar,
+    SidebarActivity,
     FullScreen,
     Close,
     UndoClose,
@@ -59,6 +61,7 @@ enum Handler {
     Ports,
     ProgramResume,
     PairDevice,
+    PairingOpen,
     StopServer,
     SelectSession,
     OpenUrl,
@@ -135,6 +138,7 @@ specs! {
     "client.settings" => Settings,
     super::recorder::EDIT => Shortcuts,
     "client.sidebar.toggle" => Sidebar,
+    SIDEBAR_ACTIVITY_TOGGLE => SidebarActivity,
     FULL_SCREEN => FullScreen,
     "client.close" => Close,
     SEARCH => Search,
@@ -154,6 +158,7 @@ specs! {
     super::ports::ACTION => Ports,
     super::program_resume::ACTION => ProgramResume,
     super::pair_device::ACTION => PairDevice,
+    super::server_pairing::ACTION => PairingOpen,
     super::server_page::STOP => StopServer,
     SELECT_SESSION => SelectSession,
     "session.new" => NewSession,
@@ -294,6 +299,24 @@ pub enum Remote {
 }
 
 impl Spec {
+    // Implicit targets can still refer to the layout before an Activity split click.
+    // Muting an explicitly named window is safe even while focus is changing.
+    fn needs_confirmed_pane(&self, args: &Value) -> bool {
+        use Handler::*;
+        match self.handler {
+            MuteTab => args.get("window_id").is_none(),
+            Compatibility => self.name.starts_with("pane."),
+            Close | Paste | CopyMode | InsertPath | GoToDirectory | Download | PaneActions
+            | SelectAll | CopyPaneId | ClearTerminal | ResetTerminal | Reconnect | PinTab
+            | SendKey | CloseTab | CloseOtherTabs | CloseSession | ClosePane | CloseLayer
+            | StopServer | RenameTab | RenameSession | MoveTab | MoveTabPrevious | MoveTabNext
+            | NewTab | Split | ZoomPane | FocusPane | FocusNextPane | FocusPreviousPane
+            | FloatPane | NewFloatingPane | MinimizeLayer | RestoreLayer | RaiseLayer
+            | ReturnToTiles => true,
+            _ => false,
+        }
+    }
+
     pub fn remote(&self) -> Remote {
         use Handler::*;
         match self.handler {
@@ -353,8 +376,8 @@ impl Spec {
             Download => Remote::Never(
                 "Only the person at this computer can choose a file to download; nothing a host sends can start one.",
             ),
-            Palette | Settings | Search | SwitchSession | Activity | PairDevice | StopServer
-            | PaneActions | Shortcuts | Ports | ProgramResume => {
+            Palette | Settings | Search | SwitchSession | Activity | PairDevice | PairingOpen
+            | StopServer | PaneActions | Shortcuts | Ports | ProgramResume => {
                 Remote::Never("Only the person at this computer can open dialogs and popups.")
             }
             ZoomIn | ZoomOut | ZoomReset => Remote::Never(
@@ -398,7 +421,7 @@ impl Spec {
                 Remote::Never("Use rex do session.select on the target host instead.")
             }
             RefreshSessions => Remote::Never("Use rex session ls instead."),
-            CollapseOtherHosts => Remote::Never(
+            CollapseOtherHosts | SidebarActivity => Remote::Never(
                 "Only the person at this computer can change saved interface preferences.",
             ),
             ChooseTheme => {
@@ -421,6 +444,7 @@ impl Spec {
                 | Handler::InsertPath
                 | Handler::GoToDirectory
                 | Handler::PairDevice
+                | Handler::PairingOpen
                 | Handler::StopServer
                 | Handler::CloseSession
                 | Handler::MoveTabPrevious
@@ -522,6 +546,7 @@ impl Spec {
             Handler::Settings => "Settings",
             Handler::Shortcuts => "Change shortcuts",
             Handler::Sidebar => "Toggle sidebar",
+            Handler::SidebarActivity => "Toggle Activity",
             Handler::FullScreen => "Toggle full screen",
             Handler::Close => "Close pane or tab",
             Handler::Search => "Search terminal",
@@ -541,6 +566,7 @@ impl Spec {
             Handler::Ports => "Show listening ports",
             Handler::ProgramResume => "Show program resume",
             Handler::PairDevice => "Pair device…",
+            Handler::PairingOpen => "Pair new device…",
             Handler::StopServer => "Stop server…",
             Handler::SelectSession => "Show session",
             Handler::OpenUrl => "Open URL",
@@ -620,8 +646,10 @@ impl Spec {
             Handler::Palette
             | Handler::Settings
             | Handler::PairDevice
+            | Handler::PairingOpen
             | Handler::StopServer
             | Handler::Sidebar
+            | Handler::SidebarActivity
             | Handler::FullScreen
             | Handler::ZoomIn
             | Handler::ZoomOut
@@ -734,6 +762,15 @@ impl Spec {
                 "additionalProperties": false
             }));
         }
+        if matches!(self.handler, Handler::NewTab) {
+            return Some(json!({
+                "type": "object",
+                "properties": {
+                    "cwd": {"type": "string", "minLength": 1}
+                },
+                "additionalProperties": false
+            }));
+        }
         if matches!(self.handler, Handler::SelectSession) {
             return Some(
                 json!({"type":"object","properties":{"session_id":{"type":"string","minLength":1},"window_id":{"type":"string","minLength":1}},"required":["session_id"],"additionalProperties":false}),
@@ -802,6 +839,13 @@ impl Spec {
                 );
         };
         match self.handler {
+            Handler::NewTab => {
+                object.is_empty()
+                    || object.len() == 1
+                        && args["cwd"].as_str().is_some_and(|cwd| {
+                            rex_rune::settings::terminal::sanitize_new_tab_cwd(cwd).is_some()
+                        })
+            }
             Handler::SelectSession => {
                 object.keys().all(|k| k == "session_id" || k == "window_id")
                     && args["session_id"].as_str().is_some_and(|id| !id.is_empty())
@@ -890,6 +934,9 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
     if s.in_copy_mode() && spec.blocked_in_copy_mode() {
         return true;
     }
+    if spec.needs_confirmed_pane(args) && s.input_waits_for_pane() {
+        return true;
+    }
     if !matches!(spec.handler, Handler::FocusHistoryReverse) {
         s.clear_focus_history_walk();
     }
@@ -900,6 +947,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
         Handler::Settings => s.perform(Intent::Settings, tx),
         Handler::Shortcuts => s.open_shortcuts(tx),
         Handler::Sidebar => s.perform(Intent::Sidebar, tx),
+        Handler::SidebarActivity => s.toggle_sidebar_activity(tx),
         Handler::PaneHeaders => s.toggle_pane_headers(),
         Handler::Toolbar => s.toggle_toolbar(),
         Handler::FullScreen => tx.toggle_full_screen(),
@@ -936,7 +984,12 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
         Handler::Search => s.open_search(),
         Handler::FindNext => s.find_step(true),
         Handler::FindPrevious => s.find_step(false),
-        Handler::NewTab => s.perform(Intent::NewWindow, tx),
+        Handler::NewTab => {
+            let cwd = args["cwd"]
+                .as_str()
+                .and_then(rex_rune::settings::terminal::sanitize_new_tab_cwd);
+            s.new_tab_on_screen(cwd, tx);
+        }
         Handler::NextTab => s.step_slot_tab(1, tx),
         Handler::PreviousTab => s.step_slot_tab(-1, tx),
         Handler::NextGlobal => s.cycle_tab(1, tx),
@@ -967,6 +1020,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
         Handler::Ports => s.show_ports(s.focused_block()),
         Handler::ProgramResume => s.show_program_resume(None),
         Handler::PairDevice => s.pair_device(),
+        Handler::PairingOpen => s.open_server_pairing(),
         Handler::StopServer => s.stop_server(),
         Handler::SelectSession => {
             let visit = s.session_visit(s.active, args);
@@ -984,7 +1038,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
         Handler::ZoomPane => s.perform(Intent::Zoom, tx),
         Handler::FocusPane => s.focus_direction(args, tx),
         Handler::PaneActions => {
-            if let Some(block) = s.focused_block() {
+            if let Some(block) = s.input_block() {
                 s.pane_menu(block, None);
             }
         }
@@ -1021,8 +1075,11 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
             }
         }
         Handler::Paste => s.paste_clipboard(tx),
+        Handler::Reconnect if s.model().awaits_retry() => {
+            s.send(s.active, HostCommand::Reconnect);
+        }
         Handler::Reconnect => {
-            if let Some(term) = s.active_terminal_mut() {
+            if let Some(term) = s.input_terminal_mut() {
                 term.send(Command::Reconnect);
             }
         }
@@ -1056,12 +1113,12 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
         }
         Handler::RenameSession => s.perform(Intent::RenameSession, tx),
         Handler::ClosePane => {
-            if let Some(target) = s.focused_block().and_then(|b| s.target(&b)) {
+            if let Some(target) = s.input_block().and_then(|b| s.target(&b)) {
                 s.perform(Intent::Pane(target, super::panel::PaneAction::Close), tx);
             }
         }
         Handler::InsertPath => {
-            if let Some(target) = s.focused_block().and_then(|b| s.target(&b)) {
+            if let Some(target) = s.input_block().and_then(|b| s.target(&b)) {
                 s.perform(
                     Intent::Pane(target, super::panel::PaneAction::InsertPath),
                     tx,
@@ -1069,7 +1126,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
             }
         }
         Handler::GoToDirectory => {
-            if let Some(target) = s.focused_block().and_then(|b| s.target(&b)) {
+            if let Some(target) = s.input_block().and_then(|b| s.target(&b)) {
                 s.perform(
                     Intent::Pane(target, super::panel::PaneAction::GoToDirectory),
                     tx,
@@ -1077,7 +1134,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
             }
         }
         Handler::Download => {
-            if let Some(target) = s.focused_block().and_then(|b| s.target(&b)) {
+            if let Some(target) = s.input_block().and_then(|b| s.target(&b)) {
                 s.perform(Intent::Pane(target, super::panel::PaneAction::Download), tx);
             }
         }
@@ -1092,7 +1149,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
                 Handler::ClearTerminal => PaneAction::Clear,
                 _ => PaneAction::Reset,
             };
-            if let Some(target) = s.focused_block().and_then(|b| s.target(&b)) {
+            if let Some(target) = s.input_block().and_then(|b| s.target(&b)) {
                 s.perform(Intent::Pane(target, verb), tx);
             }
         }
@@ -1142,7 +1199,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
         Handler::ReportIssue => s.open_link(super::commands::issue_url()),
         Handler::SendKey => {
             if let Some(payloads) = args["key"].as_str().and_then(super::keys::synthesize)
-                && let Some(term) = s.active_terminal_mut()
+                && let Some(term) = s.input_terminal_mut()
             {
                 let live = term.status().live;
                 let mut typed = false;
@@ -1520,6 +1577,16 @@ mod tests {
         assert!(!find(SEARCH).unwrap().accepts(&json!({"typo":true})));
         assert!(find(SEARCH).unwrap().accepts(&Value::Null));
         assert!(find(SEARCH).unwrap().accepts(&json!({})));
+        let new_tab = find("client.tab.new").unwrap();
+        assert!(new_tab.accepts(&Value::Null));
+        assert!(new_tab.accepts(&json!({})));
+        assert!(new_tab.accepts(&json!({"cwd": "/srv/app"})));
+        assert!(new_tab.accepts(&json!({"cwd": "~"})));
+        assert!(!new_tab.accepts(&json!({"cwd": ""})));
+        assert!(!new_tab.accepts(&json!({"cwd": "   "})));
+        assert!(!new_tab.accepts(&json!({"cwd": "/srv/\napp"})));
+        assert!(!new_tab.accepts(&json!({"cwd": 42})));
+        assert!(!new_tab.accepts(&json!({"typo": true})));
         assert!(find("client.nothing").is_none());
     }
 }

@@ -175,7 +175,7 @@ fn lowered_in(
     block: &str,
     t: &Term,
 ) -> bool {
-    !t.status().live
+    t.status().shows_strip()
         && match pane_header::placement_in(s, cx, window, block) {
             Placement::Slot => false,
             Placement::Row => {
@@ -446,7 +446,7 @@ pub fn bar(
         .box_shadow(shadow(0., 6., 18., drop_shadow(0.34)))
         // The bar is chrome: it springs to another corner. It comes and goes at once.
         .animated_changes()
-        .motion(SNAPPY)
+        .motion(chrome_motion())
         .transition(no_presence())
         // A press on the bar is the bar's: it neither reaches the terminal under it nor
         // takes the keyboard from the field.

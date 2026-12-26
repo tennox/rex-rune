@@ -1,7 +1,9 @@
 //! Settings → Terminal and what its cursor, keyboard and selection settings do in a pane.
 use super::pane_verb_tests::{Camera, app_fonts, framed_terminal, rect};
 use super::*;
-use crate::app::{panel::SettingsSection, select_copy::memory, term};
+use crate::app::{
+    panel::SettingsSection, platform::open::PORTAL_SUPPORTED, select_copy::memory, term,
+};
 use rex_rune::{
     connection::Command,
     settings::terminal::{CursorStyle, LocalEcho, OptionKey, SelectionColor},
@@ -77,6 +79,52 @@ fn choose(rt: &mut Runtime<Workspace>, control: &str, label: &str) {
 }
 
 #[test]
+fn app_link_choices_persist_locally() {
+    if !PORTAL_SUPPORTED {
+        return;
+    }
+    use rex_rune::settings::terminal::AppLinks;
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut ws = workspace();
+    ws.settings_path = dir.path().join("workspace.json");
+    let mut camera = Camera::new();
+    let mut rt =
+        super::pane_verb_tests::studio(ws, (640., 480.), Env::new(true, 2.), camera.is_some());
+    rt.update(|s, tx| {
+        s.perform(Intent::Settings, tx);
+        s.open_section(SettingsSection::Terminal);
+    });
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.settings.terminal.links_open_apps,
+        AppLinks::AskFirst
+    );
+    reveal(&mut rt, "links-open-apps");
+    if let Some(camera) = &mut camera {
+        camera.snap(&mut rt, "links-settings");
+        click(&mut rt, "links-open-apps");
+        settle(&mut rt);
+        camera.snap(&mut rt, "links-menu");
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+    }
+    for mode in [
+        AppLinks::AlwaysOpen,
+        AppLinks::NeverOpen,
+        AppLinks::AskFirst,
+    ] {
+        choose(&mut rt, "links-open-apps", mode.name());
+        assert_eq!(
+            Settings::load(&rt.state.settings_path)
+                .unwrap()
+                .terminal
+                .links_open_apps,
+            mode
+        );
+    }
+}
+
+#[test]
 fn the_page_is_headed_cards_in_order_with_a_preview_in_three_of_them() {
     let rt = terminal_settings(|_| {});
     let page = rect(&rt, "settings-scroll:terminal");
@@ -88,20 +136,24 @@ fn the_page_is_headed_cards_in_order_with_a_preview_in_three_of_them() {
         .collect();
     headings.sort_by(|a, b| a.0.total_cmp(&b.0));
     let names: Vec<&str> = headings.iter().map(|(_, name)| name.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "Typography",
-            "Layout",
-            "Colours",
-            "Cursor",
-            "Keyboard",
-            "Selection",
-            "Default shell",
-            "Titles",
-            "Path browser"
-        ]
-    );
+    let mut expected = vec![
+        "Typography",
+        "Layout",
+        "Colours",
+        "Cursor",
+        "Keyboard",
+        "Scrolling",
+        "Selection",
+        "Default shell",
+        "Tabs",
+        "Titles",
+    ];
+    if PORTAL_SUPPORTED {
+        expected.push("Links");
+    }
+    expected.push("Path browser");
+    expected.push("Permissions");
+    assert_eq!(names, expected);
     // Each preview is the first row of its card: under its heading, inside the page, an
     // image to assistive technology and never a control.
     for (key, heading) in [
@@ -202,6 +254,55 @@ fn the_cursor_preview_draws_the_chosen_shape_and_the_choice_is_saved() {
 }
 
 #[test]
+fn scroll_speed_steps_saves_omits_the_default_and_stays_in_range() {
+    let mut rt = terminal_settings(|_| {});
+    let value = |rt: &Runtime<Workspace>| rt.state.settings.terminal.scroll_multiplier();
+    let disk = |rt: &Runtime<Workspace>| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&rt.state.settings_path).unwrap()).unwrap()
+    };
+    let shows = |rt: &Runtime<Workspace>, text: &str| {
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.text.as_deref() == Some(text))
+    };
+    reveal(&mut rt, "scroll-speed-larger");
+    settle(&mut rt);
+    assert_eq!(value(&rt), 1.0);
+    assert!(shows(&rt, "1.0×"), "the control names the speed multiplier");
+
+    click(&mut rt, "scroll-speed-larger");
+    settle(&mut rt);
+    assert_eq!(value(&rt), 1.25);
+    assert!(shows(&rt, "1.25×"));
+    assert_eq!(disk(&rt)["terminal"]["scroll_multiplier"], 1.25);
+    assert_eq!(
+        Settings::load(&rt.state.settings_path)
+            .unwrap()
+            .terminal
+            .scroll_multiplier,
+        1.25
+    );
+
+    click(&mut rt, "scroll-speed-smaller");
+    settle(&mut rt);
+    assert_eq!(value(&rt), 1.0);
+    assert!(
+        disk(&rt)["terminal"].get("scroll_multiplier").is_none(),
+        "the default is omitted again"
+    );
+
+    for _ in 0..10 {
+        rt.update(|s, _| s.change_scroll_multiplier(-1));
+    }
+    assert_eq!(value(&rt), 0.25);
+    for _ in 0..40 {
+        rt.update(|s, _| s.change_scroll_multiplier(1));
+    }
+    assert_eq!(value(&rt), 5.0);
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
 fn blink_speed_is_chosen_saved_and_shown_in_the_preview_with_a_custom_cycle() {
     use rex_rune::settings::terminal::CursorBlink;
     let mut rt = terminal_settings(|_| {});
@@ -281,6 +382,58 @@ fn blink_speed_is_chosen_saved_and_shown_in_the_preview_with_a_custom_cycle() {
     assert!(disk(&rt)["terminal"].get("cursor_blink").is_none());
     assert!(!has(&rt, "cursor-blink-cycle"));
     std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn new_tab_cwd_settings_choose_edit_save_and_omit_defaults() {
+    use rex_rune::settings::terminal::NewTabCwd;
+    let mut rt = terminal_settings(|_| {});
+    let disk = |rt: &Runtime<Workspace>| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&rt.state.settings_path).unwrap()).unwrap()
+    };
+    assert_eq!(rt.state.settings.terminal.new_tab_cwd, NewTabCwd::Inherit);
+    assert!(
+        !has(&rt, "new-tab-cwd-path"),
+        "custom path input is hidden unless Custom directory is chosen"
+    );
+
+    choose(&mut rt, "new-tab-cwd", "Home directory (~)");
+    assert_eq!(rt.state.settings.terminal.new_tab_cwd, NewTabCwd::Home);
+    assert_eq!(disk(&rt)["terminal"]["new_tab_cwd"], "home");
+    assert!(!has(&rt, "new-tab-cwd-path"));
+
+    choose(&mut rt, "new-tab-cwd", "Custom directory");
+    assert_eq!(rt.state.settings.terminal.new_tab_cwd, NewTabCwd::Custom);
+    assert_eq!(disk(&rt)["terminal"]["new_tab_cwd"], "custom");
+    reveal(&mut rt, "new-tab-cwd-path");
+    click(&mut rt, "new-tab-cwd-path");
+    settle(&mut rt);
+    assert!(rt.state.new_tab_cwd_input.focused);
+    for ch in "  /srv/work  ".chars() {
+        press(&mut rt, Key::Text(ch.to_string()));
+    }
+    assert_eq!(rt.state.settings.terminal.new_tab_cwd_path, "/srv/work");
+    assert_eq!(disk(&rt)["terminal"]["new_tab_cwd_path"], "/srv/work");
+    press(&mut rt, Key::Enter);
+    settle(&mut rt);
+    assert_eq!(rt.state.new_tab_cwd_input.text, "/srv/work");
+
+    // Whitespace-only input omits the path cleanly.
+    click(&mut rt, "new-tab-cwd-path");
+    press(&mut rt, Key::End);
+    for _ in 0..rt.state.new_tab_cwd_input.text.len() {
+        press(&mut rt, Key::Backspace);
+    }
+    for _ in 0..3 {
+        press(&mut rt, Key::Text(" ".into()));
+    }
+    assert!(rt.state.settings.terminal.new_tab_cwd_path.is_empty());
+    assert!(disk(&rt)["terminal"].get("new_tab_cwd_path").is_none());
+
+    choose(&mut rt, "new-tab-cwd", "Inherit focused pane");
+    assert_eq!(rt.state.settings.terminal.new_tab_cwd, NewTabCwd::Inherit);
+    assert!(disk(&rt)["terminal"].get("new_tab_cwd").is_none());
+    assert!(!has(&rt, "new-tab-cwd-path"));
 }
 
 /// What a pane's worker was sent, besides selection events.
@@ -670,43 +823,11 @@ fn the_primary_selection_is_set_by_selecting_and_pasted_by_a_middle_click() {
 }
 
 #[test]
-fn a_middle_click_goes_to_a_tracking_program_and_shift_pastes_primary() {
-    // Tracking (mode 1000): the program keeps the button, as upstream, and Shift is the
-    // override that pastes the primary selection, as xterm, Ghostty and Alacritty do.
+fn a_middle_click_goes_to_a_program_that_tracks_the_mouse_and_nowhere_when_off() {
+    // Tracking (mode 1000): the program gets the button, as before, and nothing is pasted.
     let mut pane = Pane::new(b"\x1b[?1000hmenu", |ws| {
         ws.settings.terminal.primary_selection = true;
     });
-    memory::set("for the pane".into());
-    pane.middle_click(2.);
-    let sent = other_commands(&pane.sent);
-    assert!(
-        sent.iter().any(|c| c.contains("mouse \"press\""))
-            && !sent.iter().any(|c| c.contains("paste")),
-        "{sent:?}"
-    );
-    std::fs::remove_file(&pane.rt.state.settings_path).ok();
-
-    let mut pane = Pane::new(b"\x1b[?1000hmenu", |ws| {
-        ws.settings.terminal.primary_selection = true;
-    });
-    memory::set("for the pane".into());
-    pane.rt.physical_input(rune::PhysicalInput::Modifiers(Mods {
-        shift: true,
-        ..Default::default()
-    }));
-    pane.middle_click(2.);
-    let sent = other_commands(&pane.sent);
-    assert!(
-        sent.iter().any(|c| c.contains("paste for the pane"))
-            && !sent
-                .iter()
-                .any(|c| c.contains("mouse \"press\"") || c.contains("mouse \"release\"")),
-        "{sent:?}"
-    );
-    std::fs::remove_file(&pane.rt.state.settings_path).ok();
-
-    // The setting off, the default: the program keeps the click, Shift or not.
-    let mut pane = Pane::new(b"\x1b[?1000hmenu", |_| {});
     memory::set("not for a program".into());
     pane.middle_click(2.);
     let sent = other_commands(&pane.sent);
@@ -716,7 +837,7 @@ fn a_middle_click_goes_to_a_tracking_program_and_shift_pastes_primary() {
     );
     std::fs::remove_file(&pane.rt.state.settings_path).ok();
 
-    // The setting off on a plain pane: a middle-click does nothing at all.
+    // The setting off, the default: a middle-click on a pane does nothing at all.
     let mut pane = Pane::new(b"plain", |_| {});
     memory::set("unused".into());
     pane.middle_click(2.);
@@ -1402,7 +1523,7 @@ fn held_selection_and_lost_focus_never_copy() {
 }
 
 #[test]
-fn primary_drag_never_pastes_and_shift_middle_pastes_over_a_tracking_program() {
+fn primary_drag_and_shift_over_mouse_program_never_paste() {
     let mut pane = Pane::new(b"plain", |s| s.settings.terminal.primary_selection = true);
     let (a, b) = (pane.at(1.), pane.at(10.));
     pane.rt.button_down(a.0, a.1, rune::PointerButton::Middle);
@@ -1414,21 +1535,257 @@ fn primary_drag_never_pastes_and_shift_middle_pastes_over_a_tracking_program() {
         "dragging back is not a click"
     );
 
-    // Over a program that tracks the mouse, Shift pastes instead of the button reaching it.
     let mut pane = Pane::new(b"\x1b[?1000hmenu", |s| {
         s.settings.terminal.primary_selection = true
     });
-    memory::set("for the pane".into());
     pane.rt.physical_input(rune::PhysicalInput::Modifiers(Mods {
         shift: true,
         ..Default::default()
     }));
     pane.middle_click(2.);
-    let sent = other_commands(&pane.sent);
     assert!(
-        sent.iter().any(|c| c.contains("paste for the pane")),
-        "{sent:?}"
+        !other_commands(&pane.sent)
+            .iter()
+            .any(|c| c.contains("paste"))
     );
+}
+
+/// A pane whose program tracks the mouse, with each of the two switches as given.
+fn tracked_pane(output: &[u8], primary: bool, shift_paste: bool) -> Pane {
+    Pane::new(output, |s| {
+        s.settings.terminal.primary_selection = primary;
+        s.settings.terminal.shift_middle_click_paste = shift_paste;
+    })
+}
+
+fn hold_shift(pane: &mut Pane, shift: bool) {
+    pane.rt.physical_input(rune::PhysicalInput::Modifiers(Mods {
+        shift,
+        ..Default::default()
+    }));
+}
+
+#[test]
+fn shift_middle_click_pastes_primary_once_over_a_mouse_program() {
+    for mode in ["1000", "1002", "1003"] {
+        let output = format!("\x1b[?{mode}h\x1b[?1006hmenu");
+        let mut pane = tracked_pane(output.as_bytes(), true, true);
+        hold_shift(&mut pane, true);
+        let (x, y) = pane.at(2.5);
+        pane.rt.button_down(x, y, rune::PointerButton::Middle);
+        pane.rt.frame(1. / 60.);
+        assert!(
+            other_commands(&pane.sent).is_empty(),
+            "{mode}: nothing on the press"
+        );
+        // A hand's tremor is still a click.
+        pane.rt.pointer_move(x + 1., y);
+        pane.rt.button_up(x + 1., y, rune::PointerButton::Middle);
+        pane.rt.frame(1. / 60.);
+        assert_eq!(
+            other_commands(&pane.sent),
+            ["block:a paste primary sentinel"],
+            "{mode}: one paste and no mouse report"
+        );
+        assert_eq!(pane.clipboard(), "sentinel");
+        assert!(pane.rt.state.last_terminal_input.is_some());
+
+        // Without Shift the program still gets the button, and nothing is pasted.
+        hold_shift(&mut pane, false);
+        pane.middle_click(2.);
+        let sent = other_commands(&pane.sent);
+        for action in ["press", "release"] {
+            let report = format!("block:a mouse \"{action}\"");
+            assert_eq!(
+                sent.iter().filter(|c| **c == report).count(),
+                1,
+                "{mode}: {sent:?}"
+            );
+        }
+        assert!(
+            !sent.iter().any(|c| c.contains("paste")),
+            "{mode}: {sent:?}"
+        );
+        std::fs::remove_file(&pane.rt.state.settings_path).ok();
+    }
+}
+
+#[test]
+fn shift_middle_click_over_a_mouse_program_needs_both_switches() {
+    for (primary, shift_paste) in [(true, false), (false, true), (false, false)] {
+        let mut pane = tracked_pane(b"\x1b[?1000h\x1b[?1006hmenu", primary, shift_paste);
+        hold_shift(&mut pane, true);
+        pane.middle_click(2.);
+        assert!(
+            other_commands(&pane.sent).is_empty(),
+            "primary {primary}, shift paste {shift_paste}"
+        );
+        hold_shift(&mut pane, false);
+        pane.middle_click(2.);
+        let sent = other_commands(&pane.sent);
+        assert!(
+            sent.iter().any(|c| c == "block:a mouse \"press\"")
+                && !sent.iter().any(|c| c.contains("paste")),
+            "primary {primary}, shift paste {shift_paste}: {sent:?}"
+        );
+        std::fs::remove_file(&pane.rt.state.settings_path).ok();
+    }
+}
+
+#[test]
+fn a_shift_middle_drag_or_lost_focus_over_a_mouse_program_never_pastes() {
+    let mut pane = tracked_pane(b"\x1b[?1002h\x1b[?1006hmenu", true, true);
+    hold_shift(&mut pane, true);
+    let (a, b) = (pane.at(1.), pane.at(10.));
+    pane.rt.button_down(a.0, a.1, rune::PointerButton::Middle);
+    pane.rt.pointer_move(b.0, b.1);
+    pane.rt.pointer_move(a.0, a.1);
+    pane.rt.button_up(a.0, a.1, rune::PointerButton::Middle);
+    pane.rt.frame(1. / 60.);
+    assert!(
+        other_commands(&pane.sent).is_empty(),
+        "dragging back is not a click"
+    );
+
+    std::fs::remove_file(&pane.rt.state.settings_path).ok();
+
+    // Rune ends a held gesture itself, with a cancelled release, on Escape and on a window
+    // that loses the focus. Neither is a click, and the button's own release is not one either.
+    for escape in [true, false] {
+        let mut pane = tracked_pane(b"\x1b[?1002h\x1b[?1006hmenu", true, true);
+        hold_shift(&mut pane, true);
+        pane.rt.button_down(a.0, a.1, rune::PointerButton::Middle);
+        pane.rt.frame(1. / 60.);
+        assert!(primary_press(&pane), "escape {escape}: the press is held");
+        if escape {
+            pane.rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            });
+        } else {
+            pane.rt.window_focus(false);
+        }
+        pane.rt.frame(1. / 60.);
+        assert!(!primary_press(&pane), "escape {escape}: the press is over");
+        pane.rt.button_up(a.0, a.1, rune::PointerButton::Middle);
+        pane.rt.frame(1. / 60.);
+        let sent = other_commands(&pane.sent);
+        assert!(
+            !sent
+                .iter()
+                .any(|c| c.contains("paste") || c.contains("mouse")),
+            "escape {escape}: {sent:?}"
+        );
+        std::fs::remove_file(&pane.rt.state.settings_path).ok();
+    }
+}
+
+/// Whether the pane still holds a middle press that may paste.
+fn primary_press(pane: &Pane) -> bool {
+    let key = pane.rt.state.term_key("block:a");
+    pane.rt.state.terminals[&key].primary_press.is_some()
+}
+
+#[test]
+fn releasing_shift_before_the_button_reports_no_motion_to_a_mouse_program() {
+    // Mode 1003 hears every motion: the click stays this client's until the button is up.
+    for dragged in [false, true] {
+        let mut pane = tracked_pane(b"\x1b[?1003h\x1b[?1006hmenu", true, true);
+        hold_shift(&mut pane, true);
+        // Two points apart, on each side of the edge between two cells.
+        let (edge, y) = pane.at(3.);
+        pane.rt
+            .button_down(edge - 1., y, rune::PointerButton::Middle);
+        pane.rt.frame(1. / 60.);
+        hold_shift(&mut pane, false);
+        if dragged {
+            let far = pane.at(12.5);
+            pane.rt.pointer_move(far.0, far.1);
+            pane.rt.frame(1. / 60.);
+        }
+        pane.rt.pointer_move(edge + 1., y);
+        pane.rt.frame(1. / 60.);
+        pane.rt.button_up(edge + 1., y, rune::PointerButton::Middle);
+        pane.rt.frame(1. / 60.);
+        let expected: &[&str] = if dragged {
+            &[]
+        } else {
+            &["block:a paste primary sentinel"]
+        };
+        assert_eq!(other_commands(&pane.sent), expected, "dragged {dragged}");
+
+        // The program hears the pointer again once the button is up.
+        let next = pane.at(6.5);
+        pane.rt.pointer_move(next.0, next.1);
+        pane.rt.frame(1. / 60.);
+        assert_eq!(other_commands(&pane.sent), ["block:a mouse \"motion\""]);
+        std::fs::remove_file(&pane.rt.state.settings_path).ok();
+    }
+}
+
+#[test]
+fn a_shift_middle_paste_needs_its_setting_still_on_at_the_release() {
+    let mut pane = tracked_pane(b"\x1b[?1000h\x1b[?1006hmenu", true, true);
+    hold_shift(&mut pane, true);
+    let (x, y) = pane.at(2.5);
+    pane.rt.button_down(x, y, rune::PointerButton::Middle);
+    pane.rt.frame(1. / 60.);
+    pane.rt
+        .update(|s, _| s.settings.terminal.shift_middle_click_paste = false);
+    pane.rt.button_up(x, y, rune::PointerButton::Middle);
+    pane.rt.frame(1. / 60.);
+    assert!(other_commands(&pane.sent).is_empty());
+    std::fs::remove_file(&pane.rt.state.settings_path).ok();
+}
+
+#[test]
+fn shift_middle_click_paste_is_offered_with_primary_selection_and_saved_only_when_on() {
+    const SWITCH: &str = "shift-middle-click-paste";
+    let mut rt = terminal_settings(|_| {});
+    let disk = |rt: &Runtime<Workspace>| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&rt.state.settings_path).unwrap()).unwrap()
+    };
+    assert!(!has(&rt, SWITCH), "not offered without Primary selection");
+    flip(&mut rt, "primary-selection");
+    reveal(&mut rt, SWITCH);
+    let (above, below) = (rect(&rt, "primary-selection"), rect(&rt, SWITCH));
+    assert!(above[1] < below[1], "under Primary selection");
+    assert!(!rt.state.settings.terminal.shift_middle_click_paste);
+    assert!(
+        disk(&rt)["terminal"]
+            .get("shift_middle_click_paste")
+            .is_none()
+    );
+
+    flip(&mut rt, SWITCH);
+    assert_eq!(disk(&rt)["terminal"]["shift_middle_click_paste"], true);
+    // Its search hit now lands on its own row.
+    rt.update(|s, tx| {
+        s.settings_nav.search.text = "shift+middle-click".into();
+        s.settings_search_changed();
+        s.open_settings_hit(0, tx);
+    });
+    settle(&mut rt);
+    let (control, page) = (rect(&rt, SWITCH), rect(&rt, "settings-scroll:terminal"));
+    assert!(control[1] >= page[1] && control[1] + control[3] <= page[1] + page[3]);
+
+    // Turning Primary selection off keeps the choice for when it is on again.
+    flip(&mut rt, "primary-selection");
+    assert!(!has(&rt, SWITCH));
+    assert!(!rt.state.shift_middle_click_paste());
+    flip(&mut rt, "primary-selection");
+    assert!(rt.state.shift_middle_click_paste());
+
+    flip(&mut rt, SWITCH);
+    assert!(
+        disk(&rt)["terminal"]
+            .get("shift_middle_click_paste")
+            .is_none()
+    );
+    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 #[test]
@@ -1458,10 +1815,20 @@ fn terminal_controls_are_indexed_and_reachable_at_minimum_size() {
                 "Primary selection",
                 "primary-selection",
             ),
+            // Off with Primary selection, so its hit lands on the switch that offers it.
+            (
+                "shift+middle-click",
+                "Shift+middle-click paste",
+                "primary-selection",
+            ),
             ("selection foreground", "Foreground", "selection-foreground"),
             ("selection background", "Background", "selection-background"),
             ("rounded corners", "Rounded corners", "selection-rounded"),
             ("key sequence", "Show key sequence hints", "sequence-hints"),
+            ("scroll speed", "Scroll speed", "scroll-speed-larger"),
+            ("wheel", "Scroll speed", "scroll-speed-larger"),
+            ("touchpad", "Scroll speed", "scroll-speed-larger"),
+            ("multiplier", "Scroll speed", "scroll-speed-larger"),
             (
                 "recently used paths",
                 "Show recently used paths",
@@ -1472,7 +1839,21 @@ fn terminal_controls_are_indexed_and_reachable_at_minimum_size() {
                 "Prefer generated titles",
                 "generated-titles",
             ),
-        ] {
+            ("new tab", "New tab working directory", "new-tab-cwd"),
+            (
+                "working directory",
+                "New tab working directory",
+                "new-tab-cwd",
+            ),
+            ("cwd", "New tab working directory", "new-tab-cwd"),
+            ("custom directory", "Custom directory", "new-tab-cwd"),
+        ]
+        .into_iter()
+        .chain(PORTAL_SUPPORTED.then_some((
+            "links",
+            "Links that open apps",
+            "links-open-apps",
+        ))) {
             rt.update(|s, tx| {
                 s.settings_nav.search.text = query.into();
                 s.settings_search_changed();
@@ -1495,6 +1876,32 @@ fn terminal_controls_are_indexed_and_reachable_at_minimum_size() {
                 "{size:?} {key} vertical: {control:?} in {scroll:?}"
             );
         }
+        // When Custom directory is active, searching "custom directory" reveals the path field.
+        rt.update(|s, tx| {
+            s.set_new_tab_cwd(rex_rune::settings::terminal::NewTabCwd::Custom);
+            s.settings_nav.search.text = "custom directory".into();
+            s.settings_search_changed();
+            let index = s
+                .settings_nav
+                .hits()
+                .iter()
+                .position(|h| h.label == "Custom directory" && h.place == "Terminal")
+                .expect("custom directory hit");
+            s.open_settings_hit(index, tx);
+        });
+        settle(&mut rt);
+        let (control, scroll) = (
+            rect(&rt, "new-tab-cwd-path"),
+            rect(&rt, "settings-scroll:terminal"),
+        );
+        assert!(
+            control[0] >= scroll[0] && control[0] + control[2] <= scroll[0] + scroll[2] + 0.5,
+            "{size:?} new-tab-cwd-path horizontal: {control:?} in {scroll:?}"
+        );
+        assert!(
+            control[1] >= scroll[1] && control[1] + control[3] <= scroll[1] + scroll[3] + 0.5,
+            "{size:?} new-tab-cwd-path vertical: {control:?} in {scroll:?}"
+        );
         std::fs::remove_file(&rt.state.settings_path).ok();
     }
 }

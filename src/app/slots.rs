@@ -735,8 +735,8 @@ impl Workspace {
         self.drag = None;
         self.cancel_slot_drag();
         self.clear_focus_history_walk();
+        // Each forwarded press remembers its own pane for the matching release.
         self.bindings.sequence.clear();
-        self.forwarded.clear();
         for term in self.terminals.values_mut() {
             if let Some(edit) = &mut term.search {
                 edit.focused = false;
@@ -752,6 +752,7 @@ impl Workspace {
             return;
         };
         if retarget || self.active != host || self.slots.focused != id {
+            self.revoke_in_flight_clipboard_replies();
             self.cancel_slot_input();
             self.hosts[host]
                 .connection
@@ -1648,15 +1649,22 @@ impl Workspace {
             return;
         }
         let id = (|| {
-            let current = self.model().window()?.window_id.as_ref()?;
-            let windows = &self.model().view()?.windows;
-            let index = windows
+            let current = self.model().window()?.window_id.as_deref()?;
+            let tabs: Vec<&str> = self
+                .model()
+                .view()?
+                .windows
                 .iter()
-                .position(|w| w.window_id.as_ref() == Some(current))?;
-            windows
-                .get(index.checked_add_signed(direction)?)?
-                .window_id
-                .clone()
+                .filter_map(|w| w.window_id.as_deref())
+                .collect();
+            let index = tabs.iter().position(|&id| id == current)?;
+            let next = super::tabs::stepped_tab_index(
+                index,
+                tabs.len(),
+                direction,
+                self.settings.interface.wrap_tab_navigation,
+            )?;
+            Some(tabs[next].to_owned())
         })();
         if let Some(window) = id
             && let Some(session) = self.model().selected.clone()

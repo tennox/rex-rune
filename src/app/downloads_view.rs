@@ -381,6 +381,7 @@ pub fn popover(s: &Workspace, viewport: [f32; 2]) -> El {
             && rex_rune::platform::downloads::available().is_ok()
             && s.active_terminal().is_some_and(|term| term.status().live)
             && let Some(target) = s.model().focused().and_then(|id| s.target(id))
+            && s.is_terminal_pane(&target)
         {
             empty = empty.child(row().child(pill(
                 "download-file",
@@ -481,7 +482,7 @@ pub fn chip_label(s: &Workspace) -> Option<ChipText> {
     let pane_title = s.unified_title && super::title_row::merged(s);
     let compact = (track
         || pane_title
-        || !s.sidebar_tabs()
+        || super::toolbar::ordinary_tabs(s)
         || s.has_mode_chip()
         || s.has_waiting_prompt()
         || squeezed)
