@@ -69,7 +69,7 @@ fn resolved_glyph_dedup_cap_unknown_and_empty() {
     assert_eq!(names(&named(&[None, Some("mystery")]), 5), ["shell"]);
 }
 #[test]
-fn focused_first_server_order_and_exact_legacy_status_source() {
+fn pane_order_leads_and_exact_legacy_status_source() {
     let (mut ws, _host) = tabbed_workspace("split");
     let model = &mut ws.hosts[0].model;
     model.programs.insert("block:b".into(), "nvim".into());
@@ -129,22 +129,21 @@ fn focused_first_server_order_and_exact_legacy_status_source() {
         .app = None;
     assert_eq!(tab_activity(model, &tab).program.as_deref(), Some("nvim"));
     assert_eq!(names(&tab_programs(model, &tab), 1), ["neovim"]);
+    // The glyphs follow the pane that was there first; moving focus inside the tab
+    // reorders nothing.
     let mut tab = tab;
-    tab.focused_block_id = Some("block:c".into());
-    assert_eq!(
-        names(&tab_programs(model, &tab), 5),
-        ["claude-code", "neovim"]
-    );
-    for focus in [None, Some("missing".into())] {
-        tab.focused_block_id = focus;
-        assert_eq!(
-            tab_programs(model, &tab)[0].name,
-            tab_activity(model, &tab).program
-        );
+    for focus in [Some("block:c".into()), None, Some("missing".into())] {
+        tab.focused_block_id = focus.clone();
         assert_eq!(
             names(&tab_programs(model, &tab), 5),
             ["neovim", "claude-code"]
         );
+        if focus.as_deref() != Some("block:c") {
+            assert_eq!(
+                tab_programs(model, &tab)[0].name,
+                tab_activity(model, &tab).program
+            );
+        }
     }
     tab.layers.clear();
     assert_eq!(names(&tab_programs(model, &tab), 5), ["shell"]);
@@ -596,10 +595,11 @@ fn cached_updates_keep_pane_order_and_sidebar_status_whole() {
         m.views.get_mut("s").unwrap().windows[1].focused_block_id = Some("block:c".into());
     });
     settle(&mut rt);
-    // lazygit is Git Changes, not Git: the official set draws them differently.
+    // Focus moved to the claude pane and d now runs lazygit (Git Changes, not Git: the
+    // official set draws them differently); the row keeps the tab's pane order either way.
     assert_eq!(
         helps(&rt),
-        ["claude", "zsh", "lazygit", "git", "cargo"].map(|p| Some(p.into()))
+        ["zsh", "claude", "lazygit", "git", "cargo"].map(|p| Some(p.into()))
     );
     assert!(host.is_empty() && rt.state.claimed.is_empty());
     std::fs::remove_file(&rt.state.settings_path).ok();

@@ -238,8 +238,8 @@ fn header_buttons_act_on_their_own_pane_and_close_asks_by_name() {
                 .find(|e| e.path == path)
                 .and_then(|e| e.label.or(e.text))
         }),
-        Some("Keep running".into()),
-        "and opens on Keep running"
+        Some("Close and end programs".into()),
+        "and opens on the close the shortcut asked for"
     );
     press(&mut rt, Key::Escape);
     assert!(rt.state.panel.is_none());

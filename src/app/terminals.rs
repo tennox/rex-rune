@@ -1,7 +1,7 @@
 //! The rail and finder are two views of the same connected, cached terminals.
 //! One terminal is one Rex tab, even when its panes report different things.
 use super::{
-    activity::{TabActivity, focused_pane_label, tab_activity, tab_name_or, tab_word},
+    activity::{TabActivity, pane_label_hint, tab_activity, tab_name_or, tab_word},
     activity_list::KnownTab,
     notify::NoteTarget,
     workspace::{HostId, Workspace},
@@ -204,19 +204,17 @@ impl Workspace {
         let name = tab_name_or(model, tab.window, self.generated_titles(), || {
             // Keep the location searchable even when several panes report the same app.
             let location = format!("{} tab {}", tab.session.label, tab.position);
-            let hint = focused_pane_label(tab.window)
-                .and_then(name_hint)
-                .or_else(|| {
-                    if !shown || !section.decided_by(activity.state, unseen) {
-                        return None;
-                    }
-                    activity
-                        .source
-                        .as_deref()
-                        .filter(|app| !app.contains(['/', '\\']))
-                        .and_then(name_hint)
-                        .filter(|app| !app.eq_ignore_ascii_case("shell"))
-                });
+            let hint = pane_label_hint(tab.window).and_then(name_hint).or_else(|| {
+                if !shown || !section.decided_by(activity.state, unseen) {
+                    return None;
+                }
+                activity
+                    .source
+                    .as_deref()
+                    .filter(|app| !app.contains(['/', '\\']))
+                    .and_then(name_hint)
+                    .filter(|app| !app.eq_ignore_ascii_case("shell"))
+            });
             match hint {
                 Some(hint) => format!("{hint} · {location}"),
                 None => location,

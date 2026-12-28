@@ -30,7 +30,7 @@ fn glyph_color(rt: &Runtime<Workspace>, key: &str) -> rune::Color {
 }
 
 #[test]
-fn complete_colour_truth_table_and_focused_dedup_fallback_counts() {
+fn complete_colour_truth_table_and_pane_order_dedup_fallback_counts() {
     for (mode, expected) in MODES.into_iter().zip([
         [true, true, true, true],
         [false, false, false, true],
@@ -53,21 +53,17 @@ fn complete_colour_truth_table_and_focused_dedup_fallback_counts() {
     let (mut ws, _) = tabbed_workspace("split");
     five_programs(&mut ws);
     let model = &mut ws.hosts[0].model;
-    model.programs.insert("block:d".into(), "bash".into()); // same glyph as focused zsh
+    model.programs.insert("block:d".into(), "bash".into()); // same glyph as the leading zsh
     model.programs.insert("block:f".into(), "nvim".into());
     let mut tab = model.views["s"].windows[1].clone();
     for focus in [Some("block:b"), Some("block:e"), None, Some("missing")] {
         tab.focused_block_id = focus.map(str::to_owned);
         for count in [0, 1, 5] {
             let icons = icons_of(&tab_programs(model, &tab), count);
-            let first = if focus == Some("block:e") {
-                "git"
-            } else {
-                "shell"
-            };
+            // The first pane leads the row; moving focus inside the tab changes nothing.
             assert_eq!(
                 icons.first().map(|i| i.icon.slug),
-                (count > 0).then_some(first)
+                (count > 0).then_some("shell")
             );
             let names: std::collections::HashSet<_> = icons.iter().map(|i| i.icon.slug).collect();
             assert_eq!(names.len(), icons.len());

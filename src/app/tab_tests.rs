@@ -752,8 +752,8 @@ fn close_other_tabs_asks_once_and_closes_only_the_tabs_it_named() {
     );
     assert!(has(&rt, "tab-target:b"), "the tab that stays is outlined");
     assert!(
-        focused(&rt).is_some_and(|path| path.ends_with("cancel-close")),
-        "Keep running is the default"
+        focused(&rt).is_some_and(|path| path.ends_with("confirm-close")),
+        "Close and end programs is the answer the dialog opens on"
     );
     assert!(requests(&rx).is_empty(), "nothing closes before the answer");
 
@@ -770,7 +770,7 @@ fn close_other_tabs_asks_once_and_closes_only_the_tabs_it_named() {
     assert_eq!(sent[0].0, "session.close_window");
     assert_eq!(sent[0].2, json!({"session_id":"s","window_id":"c"}));
 
-    // Keep running closes nothing; the named action asks about the tab on screen.
+    // Escape closes nothing; the named action asks about the tab on screen.
     rt.update(|s, tx| {
         s.hosts[0]
             .model
@@ -787,7 +787,7 @@ fn close_other_tabs_asks_once_and_closes_only_the_tabs_it_named() {
         rt.state.panel.as_ref().unwrap().title,
         "Close 2 other tabs?"
     );
-    press(&mut rt, Key::Enter);
+    press(&mut rt, Key::Escape);
     assert!(rt.state.panel.is_none());
     assert!(requests(&rx).is_empty());
 

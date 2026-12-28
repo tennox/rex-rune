@@ -2031,17 +2031,32 @@ fn keyboard_close_keeps_the_safe_answer_and_never_types_into_the_terminal() {
         });
         rt.frame(1. / 60.);
         assert!(
-            focused(&rt).is_some_and(|p| p.ends_with("cancel-close")),
-            "first frame"
+            focused(&rt).is_some_and(|p| p.ends_with("confirm-close")),
+            "the dialog opens on the close the shortcut asked for"
         );
         press(&mut rt, answer.clone());
         if answer == Key::Tab {
-            assert!(focused(&rt).is_some_and(|p| p.ends_with("confirm-close")));
+            assert!(
+                focused(&rt).is_some_and(|p| p.ends_with("cancel-close")),
+                "Tab still reaches the safe answer"
+            );
             press(&mut rt, Key::Escape);
         }
         assert!(rt.state.panel.is_none());
-        assert!(requests(&host).is_empty());
-        assert!(sent_keys(&pty).is_empty());
+        // Escape and Tab-then-Escape close nothing; Return answers the close itself.
+        if answer == Key::Enter {
+            assert_eq!(
+                requests(&host).len(),
+                1,
+                "Return closed what it was asked to"
+            );
+        } else {
+            assert!(requests(&host).is_empty());
+        }
+        assert!(
+            sent_keys(&pty).is_empty(),
+            "the terminal is never typed into"
+        );
     }
     press(&mut rt, Key::Enter);
     assert_eq!(
@@ -2049,29 +2064,6 @@ fn keyboard_close_keeps_the_safe_answer_and_never_types_into_the_terminal() {
         1,
         "the terminal receives Enter after dismissal"
     );
-}
-
-#[test]
-fn close_confirmation_opens_on_keep_running_and_return_keeps_it_running() {
-    let mut ws = workspace();
-    ws.panel = Some(super::panel::Panel::new(
-        PanelKind::Confirm {
-            method: "session.close_window".into(),
-            payload: serde_json::json!({}),
-            description: "Ends programs.".into(),
-        },
-        "Close this tab?",
-        &[],
-    ));
-    let mut rt = runtime(ws);
-    let path = focused(&rt).expect("a focused control");
-    assert!(path.ends_with("cancel-close"), "focus starts on {path}");
-    press(&mut rt, Key::Enter);
-    assert!(
-        rt.state.panel.is_none(),
-        "Return pressed Keep running and closed the dialog"
-    );
-    assert!(rt.state.notices.is_empty(), "no request failed");
 }
 
 /// A pane and a tab named after a long task make a title wider than the dialog. It takes a
@@ -2122,9 +2114,9 @@ fn a_long_dialog_title_wraps_inside_the_dialog() {
     );
 }
 
-/// The steps of #106: Tab from Keep running to Close, then Return.
+/// A pane or tab close opens on its own danger button, and Return answers it at once.
 #[test]
-fn tab_to_close_and_return_ends_the_programs_where_the_platform_presses_the_focused_button() {
+fn close_confirmation_opens_on_close_and_return_closes() {
     let mut ws = workspace();
     ws.panel = Some(super::panel::Panel::new(
         PanelKind::Confirm {
@@ -2138,22 +2130,45 @@ fn tab_to_close_and_return_ends_the_programs_where_the_platform_presses_the_focu
     let rx = capture_host(&mut ws, 0);
     ws.hosts[0].model.selected = Some("s".into());
     let mut rt = runtime(ws);
-    assert!(focused(&rt).is_some_and(|p| p.ends_with("cancel-close")));
+    let path = focused(&rt).expect("a focused control");
+    assert!(path.ends_with("confirm-close"), "focus starts on {path}");
+    press(&mut rt, Key::Enter);
+    assert!(
+        rt.state.panel.is_none(),
+        "Return pressed Close and end programs and closed the dialog"
+    );
+    let sent = requests(&rx);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "session.close_window");
+    assert_eq!(sent[0].2["window_id"], "a");
+}
+
+/// The steps of #106, reversed: Tab from Close to Keep running, then Return.
+#[test]
+fn tab_to_keep_running_and_return_keeps_the_programs() {
+    let mut ws = workspace();
+    ws.panel = Some(super::panel::Panel::new(
+        PanelKind::Confirm {
+            method: "session.close_window".into(),
+            payload: serde_json::json!({"session_id": "s", "window_id": "a"}),
+            description: "Ends programs.".into(),
+        },
+        "Close this tab?",
+        &[],
+    ));
+    let rx = capture_host(&mut ws, 0);
+    ws.hosts[0].model.selected = Some("s".into());
+    let mut rt = runtime(ws);
+    assert!(focused(&rt).is_some_and(|p| p.ends_with("confirm-close")));
     press(&mut rt, Key::Tab);
-    let path = focused(&rt).expect("Close has focus after Tab");
-    assert!(path.ends_with("confirm-close"), "Tab reached {path}");
+    let path = focused(&rt).expect("Keep running has focus after Tab");
+    assert!(path.ends_with("cancel-close"), "Tab reached {path}");
     press(&mut rt, Key::Enter);
     assert!(rt.state.panel.is_none(), "Return answered the dialog");
-    let sent = requests(&rx);
-    if super::platform::keys::RETURN_PRESSES_FOCUSED {
-        // Linux and Windows: Return presses the focused Close button, as their dialogs do.
-        assert_eq!(sent.len(), 1, "{sent:?}");
-        assert_eq!(sent[0].0, "session.close_window");
-        assert_eq!(sent[0].2["window_id"], "a");
-    } else {
-        // macOS: Return is the default button's, so Keep running answered and nothing closed.
-        assert!(sent.is_empty(), "Return kept the programs: {sent:?}");
-    }
+    assert!(
+        requests(&rx).is_empty(),
+        "Keep running ended nothing on either platform"
+    );
 }
 
 /// A dialog always keeps something focused (Rune brings focus back into an open modal), so
@@ -2182,6 +2197,7 @@ fn return_with_no_button_focused_still_presses_the_default_save() {
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
+/// Space presses whichever button of a close confirmation has the focus, on every platform.
 #[test]
 fn space_presses_the_focused_close_button_on_every_platform() {
     let mut ws = workspace();
@@ -2198,6 +2214,28 @@ fn space_presses_the_focused_close_button_on_every_platform() {
     ws.hosts[0].model.selected = Some("s".into());
     let mut rt = runtime(ws);
     press(&mut rt, Key::Tab);
+    assert!(focused(&rt).is_some_and(|p| p.ends_with("cancel-close")));
+    press(&mut rt, Key::Text(" ".into()));
+    assert!(rt.state.panel.is_none());
+    assert!(
+        requests(&rx).is_empty(),
+        "Space on Keep running closes nothing"
+    );
+
+    // The same key on the button the dialog opens focused closes.
+    let mut ws = workspace();
+    ws.panel = Some(super::panel::Panel::new(
+        PanelKind::Confirm {
+            method: "session.close_window".into(),
+            payload: serde_json::json!({"session_id": "s", "window_id": "a"}),
+            description: "Ends programs.".into(),
+        },
+        "Close this tab?",
+        &[],
+    ));
+    let rx = capture_host(&mut ws, 0);
+    ws.hosts[0].model.selected = Some("s".into());
+    let mut rt = runtime(ws);
     assert!(focused(&rt).is_some_and(|p| p.ends_with("confirm-close")));
     press(&mut rt, Key::Text(" ".into()));
     assert!(rt.state.panel.is_none());
