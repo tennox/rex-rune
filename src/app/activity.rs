@@ -55,6 +55,12 @@ pub(super) fn focused_block(window: &session::Window) -> Option<&str> {
         .or_else(|| blocks(window).next())
 }
 
+/// The tab's primary pane: the first in the tab's pane order — for the right/down splits
+/// that build a tab, the pane that was there first.
+fn primary_block(window: &session::Window) -> Option<&str> {
+    blocks(window).next()
+}
+
 /// Whether a tab still has a default label, so it shows its program's title: no label, the
 /// label this client gives new tabs, or the one the server makes from the window's ID.
 pub fn default_title(window: &session::Window) -> bool {
@@ -73,8 +79,10 @@ pub fn default_title(window: &session::Window) -> bool {
     generated || label.is_none_or(|l| l == DEFAULT_TAB_LABEL)
 }
 
-/// What a tab is called: its chosen name, or for a default label, its focused program's
-/// terminal title (or generated program and directory, when preferred).
+/// What a tab is called: its chosen name, or for a default label, the first title its panes
+/// report in the tab's pane order — the pane that was there first leads, a pane with no
+/// current title steps aside — or the generated program and directory, when preferred.
+/// Focus is deliberately not read: moving between panes never renames the tab.
 pub fn tab_name(model: &HostModel, window: &session::Window, generated: bool) -> String {
     tab_name_or(model, window, generated, || {
         window
@@ -96,8 +104,8 @@ pub(super) fn tab_name_or(
     // Toolbar, sidebar, menus and close prompts share one display title.
     // Rename still edits the server's original label.
     let title = if default_title(window) {
-        focused_block(window)
-            .and_then(|b| model.shown_title(b, generated))
+        blocks(window)
+            .find_map(|b| model.shown_title(b, generated))
             .unwrap_or_else(|| Cow::Owned(fallback()))
     } else {
         Cow::Borrowed(window.label.as_deref().expect("explicit tab label"))
@@ -112,9 +120,11 @@ pub(super) fn default_pane_label(block: &session::LayerBlock) -> bool {
         })
 }
 
-/// Only a chosen label on the focused pane can stand in for a missing tab title.
-pub(super) fn focused_pane_label(window: &session::Window) -> Option<&str> {
-    let id = focused_block(window)?;
+/// Only a chosen label on a pane can stand in for a missing tab title: the primary
+/// pane's own — the first in the tab's pane order — so moving focus never changes the
+/// fallback.
+pub(super) fn pane_label_hint(window: &session::Window) -> Option<&str> {
+    let id = blocks(window).next()?;
     window
         .layers
         .iter()
@@ -190,15 +200,10 @@ impl TabActivity {
     }
 }
 
-/// Cached programs, focused pane first then stable server layer/block order.
-/// Aggregate tab severity never sorts panes. Missing focus falls back to the first block.
+/// Cached programs in the tab's pane order: the pane that was there first leads, so moving
+/// focus never reorders the glyphs. Aggregate tab severity never sorts panes.
 pub fn tab_programs(model: &HostModel, window: &session::Window) -> Vec<PaneProgram> {
-    let focused = focused_block(window);
-    focused
-        .into_iter()
-        .chain(blocks(window).filter(|b| Some(*b) != focused))
-        .map(|b| PaneProgram::of(model, b))
-        .collect()
+    blocks(window).map(|b| PaneProgram::of(model, b)).collect()
 }
 
 /// Fold a tab's records with Blocked > Error > Working > Done > Idle.
@@ -834,13 +839,13 @@ impl Workspace {
             .map(|(_, word, tone, tab)| (word, tone, tab))
     }
 
-    /// A session's icon: its current tab's focused program, else its first tab's; Shell for a
-    /// session whose layout this client hasn't read.
+    /// A session's icon: its current tab's primary pane's program, else its first tab's;
+    /// Shell for a session whose layout this client hasn't read.
     pub fn session_icon(&self, host: usize, session: &str) -> &'static ProgramIcon {
         let model = &self.hosts[host].model;
         model
             .window_of(session)
-            .and_then(focused_block)
+            .and_then(primary_block)
             .map_or_else(shell, |block| PaneProgram::of(model, block).icon())
     }
 
@@ -1140,6 +1145,53 @@ mod tests {
             let (model, window) = tab("window", label);
             assert_eq!(tab_name(&model, &window, false), "dotfiles");
         }
+    }
+
+    #[test]
+    fn a_tab_is_named_and_glyphed_from_its_primary_pane_not_its_focused_one() {
+        let mut model = HostModel::default();
+        model.titles.insert("primary".into(), ("nvim".into(), None));
+        model
+            .titles
+            .insert("aux".into(), ("tail -f build.log".into(), None));
+        model.programs.insert("primary".into(), "nvim".into());
+        model.programs.insert("aux".into(), "tail".into());
+        let window = session::Window {
+            window_id: Some("window:01a1aa89-4009-757a-a7b9-1ce89dcd0a4c".into()),
+            label: Some("Window 9dcd0a4c".into()),
+            focused_block_id: Some("aux".into()),
+            layers: vec![session::Layer {
+                blocks: vec![
+                    session::LayerBlock {
+                        block_id: Some("primary".into()),
+                        ..Default::default()
+                    },
+                    session::LayerBlock {
+                        block_id: Some("aux".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // The pane that was there first names the tab and leads the glyphs, while focus
+        // sits on the split-off pane.
+        assert_eq!(tab_name(&model, &window, false), "nvim");
+        assert_eq!(
+            tab_programs(&model, &window)
+                .into_iter()
+                .map(|p| p.name)
+                .collect::<Vec<_>>(),
+            vec![Some("nvim".to_owned()), Some("tail".to_owned())]
+        );
+        // Moving focus inside the tab changes neither.
+        let mut moved = window.clone();
+        moved.focused_block_id = Some("primary".into());
+        assert_eq!(tab_name(&model, &moved, false), "nvim");
+        // A primary pane with no title of its own lets the next pane's speak.
+        model.titles.remove("primary");
+        assert_eq!(tab_name(&model, &window, false), "tail -f build.log");
     }
 
     #[test]

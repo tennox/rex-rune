@@ -383,18 +383,27 @@ fn form(s: &Workspace, form: &Form) -> El {
     )
 }
 
-fn confirm(panel_title: &str, description: &str, blocked: Option<&str>) -> El {
+/// Whether a confirmation opens on its danger button, focused, so Return answers it: the pane
+/// and tab closes a shortcut or a menu opens (`Ctrl Shift W`, the pane and tab menus), where the
+/// person already said "close" once. The whole-session close and every other confirmation keep
+/// **Keep running** focused and Return's default instead.
+fn answers_with_return(method: &str) -> bool {
+    matches!(method, "block.close" | "session.close_window")
+}
+
+fn confirm(method: &str, panel_title: &str, description: &str, blocked: Option<&str>) -> El {
     confirmation(
         panel_title,
         description,
         "Keep running",
         "Close and end programs",
         blocked,
+        answers_with_return(method),
     )
 }
 
 fn confirm_with(panel_title: &str, description: &str, keep: &str, danger: &str) -> El {
-    confirmation(panel_title, description, keep, danger, None)
+    confirmation(panel_title, description, keep, danger, None, false)
 }
 
 fn confirmation(
@@ -403,6 +412,7 @@ fn confirmation(
     keep: &str,
     danger: &str,
     blocked: Option<&str>,
+    answers: bool,
 ) -> El {
     let body = col().gap(12.).child(title(panel_title)).child(
         text(description.to_owned())
@@ -421,28 +431,36 @@ fn confirmation(
         body
     };
     let disabled = blocked.is_some();
+    // A blocked danger button cannot be Return's answer; Keep running stays its default.
+    let answers = answers && !disabled;
     let close = pill("confirm-close", danger, Pill::Danger, 32., move |s, tx| {
         if !disabled {
             s.submit(tx);
         }
     })
     .tab_index(2);
-    body.child(
-        row()
-            .gap(8.)
-            .justify_end()
-            .child(
-                safe_default(pill("cancel-close", keep, Pill::Neutral, 32., |s, tx| {
-                    s.cancel_panel(tx)
-                }))
-                .tab_index(1),
-            )
-            .child(if disabled {
+    let cancel = pill("cancel-close", keep, Pill::Neutral, 32., |s, tx| {
+        s.cancel_panel(tx)
+    })
+    .tab_index(1);
+    let (cancel, close) = if answers {
+        // Focused and default: Return presses the focused button on Linux and Windows and
+        // the default one on macOS, so one press closes either way; Tab still reaches
+        // Keep running. A focused Keep running takes Return back where Return is the
+        // default button's (macOS), as a focused button takes it on Linux and Windows.
+        (cancel.press_on_return(), close.default_button().autofocus())
+    } else {
+        // The safe answer stays the visible default until the person tabs away from it.
+        (
+            safe_default(cancel),
+            if disabled {
                 close.disabled(true).opacity(0.5)
             } else {
                 close
-            }),
-    )
+            },
+        )
+    };
+    body.child(row().gap(8.).justify_end().child(cancel).child(close))
 }
 
 fn confirm_link(heading: &str, target: &rex_rune::links::Target, height: f32) -> El {
@@ -566,7 +584,12 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> Option<El> {
         } if method == super::server_pairing::REMOVE => {
             confirm_with(&panel.title, description, "Cancel", "Remove device")
         }
-        PanelKind::Confirm { description, .. } => confirm(
+        PanelKind::Confirm {
+            method,
+            description,
+            ..
+        } => confirm(
+            method,
             &panel.title,
             description,
             panel.layer.as_ref().and(panel.error.as_deref()),

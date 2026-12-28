@@ -609,7 +609,8 @@ number. Local chrome only: no terminal is resized and nothing is sent.
 **Show tab icons** in Interface → Sidebar and tabs saves a count from 0 to 5
 (`interface.tab_icon_count`, default 1), with a small live preview. Zero removes
 icons and their spacing; additional icons show distinct existing program glyphs
-from cached pane metadata, focused pane first, then server pane order. Toolbar and
+from cached pane metadata in the tab's pane order: the pane that was there first
+leads, so moving focus inside a tab never reorders the row. Toolbar and
 sidebar tabs share the choice, and a pane header draws its own pane's one glyph
 while the count is above zero. **Use colour for tab icons** chooses Always, Active
 pane (only its first representative glyph in the tab on screen), Active tab, or
